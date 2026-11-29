@@ -21,17 +21,21 @@ export const WATCH_POLL_S = 1;
 export const WATCH_GRACE_S = 2;
 
 /**
- * How long a watched run's end may still land after the parent's death and
- * count as the run's own end, in seconds.
+ * How long a watched run's end may still complete after the watch sees the
+ * parent gone, in seconds.
  *
- * The two events can arrive in the same instant: the parent's death and the
- * run's own end. The watcher's last look at the child can then be a whole poll
- * old, so it would signal a run that had already finished, and the close call
- * would take the window that run left. A settle before the signal gives the
- * run's own end time to land, and one more look at the child then reads it. The
- * race is about one process-state read wide (about 1 ms, measured in the #1014
- * review); two seconds is a thousand times that, and it delays the end of a run
- * that is truly orphaned by only that much.
+ * The two events can land in the same instant: the parent's death and the run's
+ * own end. The look the watch takes at the child in the iteration that breaks is
+ * one process-state read older than that break, so a run that is ending is often
+ * still alive there. A run that completes its own end inside the settle ended by
+ * itself and keeps its window; a run still alive after it is the stray the watch
+ * removes.
+ *
+ * The width is set by how long a run's own end can take, and not by the width of
+ * the race: a child that finishes its work then exits, and a loaded host can
+ * stretch that end to about a second. Two seconds is a bound above that case,
+ * and it is also the value of `WATCH_GRACE_S`; the two constants stay separate,
+ * so that tuning one of them cannot move the other by accident.
  */
 export const WATCH_SETTLE_S = 2;
 
@@ -258,11 +262,11 @@ export function watchdogLines(opts: WatchOptions = {}): string[] {
   // it pays the settle.
   const settle = opts.closeWindow
     ? [
-        "  # A run that was already ending when the parent died keeps its window:",
-        "  # the look above can be a whole poll old, so the child's own end may",
-        "  # land after the parent's. The settle gives it time to land, and the",
-        "  # look below reads it. A run still alive here is the stray this watch",
-        "  # removes.",
+        "  # A run that was already ending when the parent died keeps its window.",
+        "  # The look above is one process-state read older than the break, so a",
+        "  # run that is ending is often still alive there; its own end completes",
+        "  # inside this settle, and the look below then reads it. A run still",
+        "  # alive here is the stray this watch removes.",
         `  command sleep ${WATCH_SETTLE_S}`,
         '  pid_gone "$child" && exit 0',
       ]

@@ -146,8 +146,8 @@ A person can end a watched run at any moment:
 - Quit the child (`Ctrl+D`, `/quit`) or close the window while it waits at its
   prompt: the run completed, and the answer is its last message.
 - Close the window while a turn is still running: kitty kills the child. The
-  parent notices within about three seconds (a two-second liveness poll plus a
-  grace period), keeps what the child had already finished, and reports the run
+  parent notices within about three seconds (a one-second liveness poll plus a
+  two-second grace), keeps what the child had already finished, and reports the run
   as **stopped**, not completed. The message says that only finished messages
   are included, so the parent does not read an older answer as the answer to
   its task.
@@ -177,16 +177,16 @@ the child alone, and the close call ends the rest: kitty ends what lives in the
 window it closes, so the commands the child started go too. A held window closes
 as well, because the run has no parent to report to and a stray window is what
 this watch exists to remove — but only for a run the watch ended. A run's own
-end and pi's death can land in the same instant, and the watcher's last look at
-the child can be a whole poll old, so the watch gives the run two seconds after
-it sees pi gone and then looks at the child again. A run that ended inside those
-two seconds ended by itself, and its window stays: a held window is the
-person's to read, and no signal of this watch touched it. A run still alive
-after them is the stray this watch removes. It signals that run, whatever
-status the run's own signal handler gives, and closes the window. The two
-seconds only delay the end of a run that is truly orphaned. If that close call
-itself fails, the child is still gone, and the window stays open with the
-commands it started, for a person to close.
+end and pi's death can land in the same instant, and the watch can take its last
+look at the child before that end completes, so the watch gives the run two
+seconds after it sees pi gone and then looks at the child again. A run that
+completed its own end inside those two seconds ended by itself, and its window
+stays: a held window is the person's to read, and no signal of this watch
+touched it. A run still alive after them is the stray this watch removes. It
+signals that run, whatever status the run's own signal handler gives, and
+closes the window. The two seconds only delay the end of a run that is truly
+orphaned. If that close call itself fails, the child is still gone, and the
+window stays open with the commands it started, for a person to close.
 
 The watcher kills only on evidence: when `ps` cannot answer for any pid, it
 cannot tell a live parent from a dead one, so it leaves the run alone. That is
@@ -210,11 +210,12 @@ pi reads pi as gone.
 The watcher stops at the end of a normal run, so it does not close a window that
 `hold` keeps open. A run that ends by itself at the same instant that pi dies
 keeps its window too: the watch settles before it signals, so a run whose own
-end lands in those two seconds is seen to have ended and is left alone. Only a
-run that is still alive after the settle is the stray the watch removes, held
-or not. The race this settles is about one process-state read wide, so two
-seconds covers it thousands of times over; a shorter settle would trade that
-margin for a shorter delay before an orphaned run ends.
+end completes inside those two seconds is seen to have ended and is left alone.
+Only a run that is still alive after the settle is the stray the watch removes,
+held or not. The width of the settle is set by how long a run's own end takes:
+a child that finishes its work then exits, and a loaded host can stretch that
+end to about a second. It is `WATCH_SETTLE_S`, two seconds, the same number as
+the grace between the signal and the kill.
 
 A shell function inherited from whatever started pi cannot change what the
 watch does. Every command it runs goes through `command`: a `tr` that prints
