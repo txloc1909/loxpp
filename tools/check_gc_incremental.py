@@ -112,6 +112,11 @@ def read_trace(path, stderr):
     stops at the end of a line, or a failed write before a good one, can
     leave no line that is damaged. Only the VM can see such a failure.
 
+    Use it only for a trace whose writer ends the process, or stops before
+    the process ends. endProcess() flushes each stream and then calls
+    _Exit(), and a worker that still runs between the two calls can write
+    more. Its trace can then be cut with no failed write.
+
     Each failure shows stderr, the stderr of the run: the VM says there why
     it cannot open a trace.
     """
