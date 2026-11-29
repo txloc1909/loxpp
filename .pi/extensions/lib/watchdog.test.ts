@@ -70,10 +70,10 @@ const PS_READ_PROBE_MS = 500;
  */
 const LIMIT_PROBE_MS = 200;
 /**
- * Every wait, and every `ps` read that asks for the host allowance, draws on
- * this budget, so their sum cannot exceed it. Two reads keep their own limit
- * and this budget does not bound them: `parentArgs`, whose empty answer a run
- * allows, and `state`, whose `ps` takes no limit of its own (#1376).
+ * Every wait, and every `ps` read, draws on this budget, so their sum cannot
+ * exceed it. A read of a process state takes the limit of the wait it feeds, so
+ * it can never outlast that wait. A read of the parent's start time takes the
+ * start allowance, the same allowance a run's start draws on.
  */
 const WAIT_BUDGET_MS = 90_000;
 
@@ -158,11 +158,20 @@ async function killParent(parent: ChildProcess): Promise<void> {
  * The two arguments a run script takes: the parent pid, and the parent's start
  * time, which production reads with `parentStartTime` while the parent is
  * certainly alive.
+ *
+ * The read takes `timeoutMs`, the test's allowance for host work, and not the
+ * limit production gives its own call: that limit bounds what a `ps` may cost a
+ * launch, and a starved host starts `ps` slower than it. A read that gives no
+ * answer must fail here. The run script accepts an empty token and watches the
+ * pid alone, so a run left without one would test less than the test states.
  */
-function parentArgs(parent: ChildProcess): string[] {
+function parentArgs(parent: ChildProcess, timeoutMs: number): string[] {
+  // The argument is required, but `node --test` strips types without checking
+  // them, so a call site that omits it must fail here and not hang.
+  assert.ok(Number.isFinite(timeoutMs) && timeoutMs > 0, `a read of the parent's start time needs a finite limit, and got ${timeoutMs}`);
   const pid = parent.pid;
   assert.ok(pid !== undefined, "the stand-in parent has a pid");
-  return [String(pid), startTimeOf(pid)];
+  return [String(pid), parentStart(pid, timeoutMs)];
 }
 
 /**
@@ -315,10 +324,21 @@ async function stopRun(run: ChildProcess, timeoutMs: number): Promise<void> {
   }, timeoutMs);
 }
 
-/** The first letter of the process state: `Z` for an exited process. */
-function state(pid: number): string {
-  const out = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout;
-  return out.trim().slice(0, 1);
+/**
+ * The first letter of the process state: `Z` for an exited process, or none when
+ * the read gives no answer.
+ *
+ * `timeoutMs` bounds this one read, and the caller waits for the state with the
+ * same limit. A `ps` that hangs then returns no letter instead of blocking the
+ * event loop past that wait, and the wait's own limit ends the loop with the
+ * read it names.
+ */
+function state(pid: number, timeoutMs: number): string {
+  // The argument is required, but `node --test` strips types without checking
+  // them, so a call site that omits it must fail here and not hang.
+  assert.ok(Number.isFinite(timeoutMs) && timeoutMs > 0, `a read of a process state needs a finite limit, and got ${timeoutMs}`);
+  const out = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: timeoutMs }).stdout;
+  return (out ?? "").trim().slice(0, 1);
 }
 
 /** An exited process that nobody has reaped yet still answers `kill -0`. */
@@ -561,7 +581,7 @@ processTest("a watched run ends its child and closes its window when the parent 
     const parent = standInParent();
     // Detached, as kitty starts a window's command: the script leads its own
     // process group, so a group signal cannot reach this test process.
-    const script = spawn("/bin/sh", [scriptPath, ...parentArgs(parent)], {
+    const script = spawn("/bin/sh", [scriptPath, ...parentArgs(parent, startLeft())], {
       detached: true,
       stdio: "ignore",
       env: { ...process.env, KITTY_WINDOW_ID: "42" },
@@ -645,7 +665,7 @@ processTest("a run that is slow to start its child keeps its wait", async (left,
     );
 
     const parent = standInParent();
-    const script = spawn("/bin/sh", [slowPath, ...parentArgs(parent)], {
+    const script = spawn("/bin/sh", [slowPath, ...parentArgs(parent, startLeft())], {
       detached: true,
       stdio: "ignore",
       env: { ...process.env, KITTY_WINDOW_ID: "42" },
@@ -774,6 +794,24 @@ processTest("a ps that is slow to start still gives the parent's start time", as
   });
 });
 
+processTest("the arguments a run takes carry the parent's start time within the test's allowance", async (_left, startLeft) => {
+  await withTempDir(async (dir) => {
+    const parent = standInParent();
+    try {
+      // The limit production gives its own read bounds what a `ps` may cost a
+      // launch, and this fake `ps` starts slower than that. A call site that
+      // read with that limit would hand the run an empty token, which the run
+      // script accepts as a reason to watch the pid alone, so the test of a
+      // reused pid would silently degrade into a state-only run.
+      const args = await withSlowPs(dir, "slow-args", () => parentArgs(parent, startLeft()));
+      assert.equal(args[0], String(parent.pid), "the run gets the stand-in parent's pid");
+      assert.notEqual(args[1], "", "the run gets the parent's start time, and not the state-only fallback");
+    } finally {
+      parent.kill("SIGKILL");
+    }
+  });
+});
+
 processTest("a ps that gives no answer names the read that gave it", async () => {
   await withTempDir(async (dir) => {
     // A `ps` that is not installed, or one that a policy stops, answers
@@ -854,7 +892,7 @@ processTest("a child that ignores SIGTERM is killed after the grace", async (lef
     });
 
     const parent = standInParent();
-    const script = spawn("/bin/sh", [scriptPath, ...parentArgs(parent)], {
+    const script = spawn("/bin/sh", [scriptPath, ...parentArgs(parent, startLeft())], {
       detached: true,
       stdio: "ignore",
       env: { ...process.env, KITTY_WINDOW_ID: "42" },
@@ -899,7 +937,7 @@ processTest("a ps that cannot read pid 1 still lets the run end", async (left, s
     );
 
     const parent = standInParent();
-    const script = spawn("/bin/sh", [scriptPath, ...parentArgs(parent)], {
+    const script = spawn("/bin/sh", [scriptPath, ...parentArgs(parent, startLeft())], {
       detached: true,
       stdio: "ignore",
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, KITTY_WINDOW_ID: "42" },
@@ -926,7 +964,7 @@ processTest("a watcher ends when its script is signalled alone", async (left, st
     });
 
     const parent = standInParent();
-    const script = spawn("/bin/sh", [scriptPath, ...parentArgs(parent)], {
+    const script = spawn("/bin/sh", [scriptPath, ...parentArgs(parent, startLeft())], {
       detached: true,
       stdio: "ignore",
       env: { ...process.env, KITTY_WINDOW_ID: "42" },
@@ -1003,7 +1041,7 @@ processTest(
     // A `tr` that prints nothing leaves `process_state` empty for every pid, so
     // `pid_gone` answers "gone" for all of them and the watcher exits at its
     // first poll: the run then outlives the parent.
-    const script = shadowedRun(scriptPath, parentArgs(parent), oneShadow("tr", ":"));
+    const script = shadowedRun(scriptPath, parentArgs(parent, startLeft()), oneShadow("tr", ":"));
     try {
       const childPid = await readPid(childPidFile, script, startLeft());
       await killParent(parent);
@@ -1030,7 +1068,7 @@ processTest(
     const parent = standInParent();
     // A `head` that prints nothing makes `ps` read as unable to answer, which
     // the fallback takes as "leave the run alone".
-    const script = shadowedRun(scriptPath, parentArgs(parent), oneShadow("head", ":"));
+    const script = shadowedRun(scriptPath, parentArgs(parent, startLeft()), oneShadow("head", ":"));
     try {
       const childPid = await readPid(childPidFile, script, startLeft());
       await killParent(parent);
@@ -1057,7 +1095,7 @@ processTest(
     const parent = standInParent();
     // A `sleep` that blocks forever stops the poll, so the watcher never sees
     // the dead parent.
-    const script = shadowedRun(scriptPath, parentArgs(parent), oneShadow("sleep", "command sleep 60"));
+    const script = shadowedRun(scriptPath, parentArgs(parent, startLeft()), oneShadow("sleep", "command sleep 60"));
     try {
       const childPid = await readPid(childPidFile, script, startLeft());
       await killParent(parent);
@@ -1073,7 +1111,7 @@ processTest(
 
 processTest(
   "a shadowed printf does not lose the run's exit code",
-  async (left) => {
+  async (left, startLeft) => {
   await withTempDir(async (dir) => {
     const exitPath = path.join(dir, "exit.code");
     const scriptPath = await watchedScript(dir, {
@@ -1084,7 +1122,7 @@ processTest(
     const parent = standInParent();
     // A `printf` that prints nothing would leave the exit file empty, and the
     // parent reads that file as the run's result.
-    const script = shadowedRun(scriptPath, parentArgs(parent), oneShadow("printf", ":"));
+    const script = shadowedRun(scriptPath, parentArgs(parent, startLeft()), oneShadow("printf", ":"));
     try {
       await waitFor("the script to end", () => script.exitCode !== null || script.signalCode !== null, left());
       assert.equal((await fs.promises.readFile(exitPath, "utf8")).trim(), "7", "the child's code reached the file");
@@ -1112,7 +1150,7 @@ processTest(
     // The script clears it with `unset -f command`, and that line cannot be
     // shadowed: in POSIX mode bash does not import a function for a special
     // builtin, and `unset` is one.
-    const script = shadowedRun(scriptPath, parentArgs(parent), oneShadow("command", ":"));
+    const script = shadowedRun(scriptPath, parentArgs(parent, startLeft()), oneShadow("command", ":"));
     try {
       const childPid = await readPid(childPidFile, script, startLeft());
       await killParent(parent);
@@ -1141,7 +1179,7 @@ processTest(
     // `[` decides every test in the watcher, `wait` holds the script at the
     // child, and `cd` puts the child where the caller asked. bash imports a
     // function for each of the three.
-    const script = shadowedRun(scriptPath, parentArgs(parent), [
+    const script = shadowedRun(scriptPath, parentArgs(parent, startLeft()), [
       "[() { return 1; }",
       "wait() { return 0; }",
       "cd() { return 0; }",
@@ -1210,7 +1248,7 @@ processTest(
     // The wrapper leads its own group, so `leads_group` decides whether the
     // signal reaches the grandchild. A `[` that answers 1 makes it read "not
     // leading" and signal the child alone.
-    const wrapper = shadowedRun(wrapperPath, parentArgs(parent), oneShadow("[", "return 1"));
+    const wrapper = shadowedRun(wrapperPath, parentArgs(parent, startLeft()), oneShadow("[", "return 1"));
     try {
       const childPid = await readPid(childPidFile, wrapper, startLeft());
       // A grandchild outlives the shell that starts it, so the wrapper's end
@@ -1228,7 +1266,7 @@ processTest(
   NO_SHADOWS,
 );
 
-processTest("a run that ends on its own leaves its held window alone when the parent dies later", async (left) => {
+processTest("a run that ends on its own leaves its held window alone when the parent dies later", async (left, startLeft) => {
   await withTempDir(async (dir) => {
     const kitten = await fakeKitten(dir);
     const exitPath = path.join(dir, "exit.code");
@@ -1239,7 +1277,7 @@ processTest("a run that ends on its own leaves its held window alone when the pa
     });
 
     const parent = standInParent();
-    const script = spawn("/bin/sh", [scriptPath, ...parentArgs(parent)], {
+    const script = spawn("/bin/sh", [scriptPath, ...parentArgs(parent, startLeft())], {
       detached: true,
       stdio: "ignore",
       env: { ...process.env, KITTY_WINDOW_ID: "42" },
@@ -1274,7 +1312,7 @@ processTest("the unattended wrapper never signals a group it does not lead", asy
     // signal would reach the test runner. The bystander makes that visible.
     const parent = standInParent();
     const bystander = standInParent();
-    const wrapper = spawn("/bin/sh", ["-c", script, "loxpp-subagent", ...parentArgs(parent)], { stdio: "ignore" });
+    const wrapper = spawn("/bin/sh", ["-c", script, "loxpp-subagent", ...parentArgs(parent, startLeft())], { stdio: "ignore" });
     try {
       const childPid = await readPid(childPidFile, wrapper, startLeft());
       await killParent(parent);
@@ -1310,7 +1348,7 @@ processTest("a ps that cannot answer does not make a live parent look dead", asy
     await fs.promises.writeFile(path.join(bin, "ps"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
 
     const parent = standInParent();
-    const script = spawn("/bin/sh", [scriptPath, ...parentArgs(parent)], {
+    const script = spawn("/bin/sh", [scriptPath, ...parentArgs(parent, startLeft())], {
       detached: true,
       stdio: "ignore",
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, KITTY_WINDOW_ID: "42" },
@@ -1329,6 +1367,20 @@ processTest("a ps that cannot answer does not make a live parent look dead", asy
       parent.kill("SIGKILL");
       await stopRun(script, left());
     }
+  });
+});
+
+processTest("a ps that gives no answer for a process state is cut off at the read's limit", async () => {
+  await withTempDir(async (dir) => {
+    // A `ps` that hangs would hold the event loop, so the wait that asked for
+    // the state would never reach its own limit. The read takes that limit, and
+    // gives no letter instead: without the limit this read answers `R` or `S`
+    // after the ps delay, and the assertion below fails.
+    const began = Date.now();
+    const letter = await withSlowPs(dir, "slow-state", () => state(process.pid, LIMIT_PROBE_MS));
+    const spent = Date.now() - began;
+    assert.equal(letter, "", "a read that outlasts its limit gives no state letter");
+    assert.ok(spent < SLOW_PS_S * 1000, `the read ended at its limit, and not after the ps delay (${spent} ms)`);
   });
 });
 
@@ -1362,7 +1414,10 @@ processTest("a zombie parent counts as dead, so its run ends", async (left, star
     try {
       const zombie = await readPid(zombiePidFile, holder, startLeft());
       process.kill(zombie, "SIGKILL");
-      await waitFor("the state to become a zombie", () => /^Z/.test(state(zombie)), Math.min(5000, left()));
+      // The reads take the limit of the wait they feed, so a `ps` that hangs
+      // gives no letter instead of blocking this loop past the wait.
+      const stateWait = Math.min(5000, left());
+      await waitFor("the state to become a zombie", () => /^Z/.test(state(zombie, stateWait)), stateWait);
       assert.equal(alive(zombie), false, "the test helper counts a zombie as gone");
       assert.doesNotThrow(() => process.kill(zombie, 0), "the zombie still answers kill -0");
 
@@ -1400,7 +1455,7 @@ processTest("an unattended wrapper ends its child and its grandchild when the pa
 
     const parent = standInParent();
     // Detached, as print.ts spawns it: the wrapper leads its own process group.
-    const wrapper = spawn("/bin/sh", ["-c", script, "loxpp-subagent", ...parentArgs(parent)], {
+    const wrapper = spawn("/bin/sh", ["-c", script, "loxpp-subagent", ...parentArgs(parent, startLeft())], {
       detached: true,
       stdio: "ignore",
     });
