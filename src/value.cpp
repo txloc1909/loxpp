@@ -184,9 +184,9 @@ namespace {
 // The finalizer of MurmurHash3 (fmix64). Each input bit changes about half
 // of the output bits. A map takes its bucket from the low bits of the hash
 // and probes linearly, so a key set whose low bits do not vary would share
-// one run of buckets, and each insert would cost O(n) probes. Whole-number
-// doubles have a zero low word, and Ints at a stride of 2^k have zero low
-// bits, so their raw bits must not be the hash.
+// one run of buckets, and each insert would cost O(n) probes. A whole-number
+// double below 2^21 in magnitude has a zero low word, and Ints at a stride of
+// 2^k have zero low bits, so their raw bits must not be the hash.
 uint32_t mixHashBits(uint64_t k) {
     k ^= k >> 33;
     k *= 0xff51afd7ed558ccdULL;
