@@ -121,6 +121,13 @@ test("the qbe scope runs CI's QBE toolchain steps, command for command", () => {
   const imageAt = steps.findIndex((step) => step.name === "Build dev-qbe image");
   assert.notEqual(imageAt, -1, "the QBE job builds its own image step first");
 
+  // The gate's list starts at the image build, so a check step placed above it
+  // would be compared by nothing. The job's steps there must run nothing: they
+  // are the checkout and buildx steps today (#881).
+  for (const step of steps.slice(0, imageAt)) {
+    assert.equal(step.run, undefined, `CI's "${step.name}" step runs something before the image build`);
+  }
+
   const jobSteps = steps.slice(imageAt + 1);
   assert.equal(
     QBE_GATE_STEPS.length,
