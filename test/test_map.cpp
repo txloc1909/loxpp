@@ -631,3 +631,93 @@ TEST(MapCapacity, MapDelShrinksAMapWhenMostKeysGo) {
     }
     mm.popTempRoot();
 }
+
+// ---------------------------------------------------------------------------
+// A print of a Map whose key's __str__ changes that Map
+// ---------------------------------------------------------------------------
+
+// The keys that the print renders. A String key renders as its text, so each
+// name is followed by ":" in the output.
+static int countRendered(const std::string& out, const std::string& name) {
+    int n = 0;
+    const std::string needle = name + ":";
+    for (std::size_t at = out.find(needle); at != std::string::npos;
+         at = out.find(needle, at + 1)) {
+        if (at == 0 || out[at - 1] == ' ' || out[at - 1] == '{') {
+            ++n;
+        }
+    }
+    return n;
+}
+
+// A key whose __str__ removes 1000 keys of the Map that is printed. Each key
+// that stays must render once. A shrink during the walk would move the keys
+// that the walk had not reached, and they would not render (or render
+// twice). Three Maps put the key K at three other buckets.
+TEST(MapPrint, AStrThatRemovesKeysOfThePrintedMapRendersEachKeyThatStays) {
+    VMTestHarness h;
+    ASSERT_EQ(h.run(R"(
+        class K {
+            init(h) { this.h = h; this.m = nil; }
+            __hash__() { return this.h; }
+            __eq__(other) { return false; }
+            __str__() {
+                var i = 0;
+                while (i < 1000) { this.m.del("gone" + str(i)); i = i + 1; }
+                return "K";
+            }
+        }
+        fun build(h) {
+            var m = {};
+            var k = K(h);
+            k.m = m;
+            var i = 0;
+            while (i < 1000) { m["gone" + str(i)] = i; i = i + 1; }
+            i = 0;
+            while (i < 50) { m["keep" + str(i)] = i; i = i + 1; }
+            m[k] = "v";
+            return m;
+        }
+        var s1 = str(build(7));
+        var s2 = str(build(1234567));
+        var s3 = str(build(-99));
+    )"),
+              InterpretResult::OK);
+    for (const char* name : {"s1", "s2", "s3"}) {
+        const std::string out = h.getGlobalStr(name);
+        EXPECT_EQ(countRendered(out, "K"), 1) << name;
+        for (int i = 0; i < 50; ++i) {
+            EXPECT_EQ(countRendered(out, "keep" + std::to_string(i)), 1)
+                << name << " keep" << i;
+        }
+    }
+}
+
+// A key whose __str__ inserts keys until the Map grows. The walk must not
+// read the buckets that the growth freed (an ASan build reports it).
+TEST(MapPrint, AStrThatGrowsThePrintedMapReadsNoFreedBucket) {
+    VMTestHarness h;
+    ASSERT_EQ(h.run(R"(
+        class K {
+            init() { this.m = nil; }
+            __hash__() { return 3; }
+            __eq__(other) { return false; }
+            __str__() {
+                var i = 0;
+                while (i < 3000) { this.m["new" + str(i)] = i; i = i + 1; }
+                return "K";
+            }
+        }
+        var m = {};
+        var k = K();
+        k.m = m;
+        var i = 0;
+        while (i < 20) { m["old" + str(i)] = i; i = i + 1; }
+        m[k] = "v";
+        var s = str(m);
+        var n = len(m);
+    )"),
+              InterpretResult::OK);
+    EXPECT_EQ(h.getGlobalStr("n"), "3021");
+    EXPECT_EQ(countRendered(h.getGlobalStr("s"), "K"), 1);
+}
