@@ -27,6 +27,7 @@ class CoreHashMap {
     int m_cap{0};
     int m_count{0};
     int m_dead{0};
+    std::uint32_t m_rehashes{0};
 
     // Works for both Entry* and const Entry* by template deduction on E.
     template <typename E, typename KeyMatch>
@@ -77,6 +78,7 @@ class CoreHashMap {
         m_cap = newCap;
         m_count = saved;
         m_dead = 0;
+        ++m_rehashes;
     }
 
     void release() noexcept {
@@ -195,7 +197,8 @@ class CoreHashMap {
 
     // Calls fn for each live entry of the buckets [from, to), and returns the
     // index of the first bucket that it did not visit. A collector that traces
-    // a large map in parts keeps this index between its steps.
+    // a large map in parts keeps this index between its steps, and starts
+    // again when rehashes() changes.
     template <typename F>
     int forEachRange(int from, int to, F&& fn) const {
         int end = to < m_cap ? to : m_cap;
@@ -224,5 +227,10 @@ class CoreHashMap {
 
     [[nodiscard]] int count() const { return m_count; }
     [[nodiscard]] int capacity() const { return m_cap; }
+    // The number of rehashes so far. A rehash moves the entries, and a
+    // shrink and a growth can bring the capacity back to an earlier value,
+    // so a reader that keeps a bucket index while the table can change
+    // compares this, not the capacity.
+    [[nodiscard]] std::uint32_t rehashes() const { return m_rehashes; }
     [[nodiscard]] const Entry* entryAt(int i) const { return &m_buckets[i]; }
 };

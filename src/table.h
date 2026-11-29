@@ -64,8 +64,10 @@ class Table {
         m_map.forEach([&fn](const Entry& e) { fn(e.key, e.value); });
     }
 
-    // The number of buckets. It changes only when the table rehashes.
+    // The number of buckets.
     [[nodiscard]] int capacity() const { return m_map.capacity(); }
+    // See CoreHashMap::rehashes.
+    [[nodiscard]] std::uint32_t rehashes() const { return m_map.rehashes(); }
     // fn(key, value) for each live entry of the buckets [from, to). Returns
     // the first bucket that it did not visit.
     template <typename F>
