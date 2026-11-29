@@ -259,14 +259,18 @@ export function watchdogLines(opts: WatchOptions = {}): string[] {
     : [];
   // A run that was already ending when the parent died keeps its window, so it
   // is not signalled at all. Only a watched run has a window to lose, so only
-  // it pays the settle.
+  // it pays the settle. The look the loop takes at the child, just before it
+  // reads the parent, is one process-state read old: a run that is ending is
+  // often still alive there. This settle covers the length of such an end, about
+  // a second on a loaded host, and the look below then reads it.
   const settle = opts.closeWindow
     ? [
         "  # A run that was already ending when the parent died keeps its window.",
-        "  # The look above is one process-state read older than the break, so a",
-        "  # run that is ending is often still alive there; its own end completes",
-        "  # inside this settle, and the look below then reads it. A run still",
-        "  # alive here is the stray this watch removes.",
+        "  # The loop's look at the child, just before it read the parent, is one",
+        "  # process-state read old, so a run that is ending is often still alive",
+        "  # there. This settle covers the length of such an end, about a second on",
+        "  # a loaded host, and the look below then reads it. A run still alive here",
+        "  # is the stray this watch removes.",
         `  command sleep ${WATCH_SETTLE_S}`,
         '  pid_gone "$child" && exit 0',
       ]

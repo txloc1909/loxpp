@@ -146,10 +146,11 @@ A person can end a watched run at any moment:
 - Quit the child (`Ctrl+D`, `/quit`) or close the window while it waits at its
   prompt: the run completed, and the answer is its last message.
 - Close the window while a turn is still running: kitty kills the child. The
-  parent notices within about three seconds (a one-second liveness poll plus a
-  two-second grace), keeps what the child had already finished, and reports the run
-  as **stopped**, not completed. The message says that only finished messages
-  are included, so the parent does not read an older answer as the answer to
+  parent notices within about three and a half seconds (a two-second liveness
+  poll plus a one-and-a-half-second grace), keeps what the child had already
+  finished, and reports the run as **stopped**, not completed. The message says
+  that only finished messages are included, so the parent does not read an older
+  answer as the answer to
   its task.
 - The last turn itself failed or was interrupted: the run is a failure, even if
   the person closes the window afterwards.
