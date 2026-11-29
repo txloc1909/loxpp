@@ -5191,23 +5191,100 @@ def wait_count(srv, channel, want, seconds=5):
 
 
 PS9_OBJECT_LIMIT = 100000
+# The baseline of the server is about 0.5 MB. One round of 200000 channels
+# needs 8 MiB of intern buckets and 12 MiB of Map buckets, so a table that
+# keeps the buckets of even one round fails.
+PS9_BYTES_LIMIT = 4 << 20
 PS9_BATCH = 20000
 PS9_EXTRA_BATCHES = 25
 
 
-def ps9_last_objects(path, churn_at):
-    """The live object count of the last collector record that ends after
-    churn_at, or None when there is none. The end time is t4 in a "gc" line
-    and t1 in a "cycle" line; an "exit" record does not count."""
+def ps9_last_record(path, churn_at):
+    """The live object count and the live bytes of the last collector record
+    that ends after churn_at, or None when there is none. The end time is t4
+    in a "gc" line and t1 in a "cycle" line; an "exit" record does not count.
+    The live bytes are bytes_after in a "gc" line and bytes_live in a "cycle"
+    line: the bytes_after of a cycle also holds what the program made during
+    the cycle."""
     last = None
     with open(path) as f:
         for line in f:
             if line.startswith(("gc ", "cycle ")) and line.endswith("\n"):
                 fields = dict(x.split("=", 1) for x in line.split()[1:])
-                ended = int(fields["t4" if line.startswith("gc ") else "t1"])
+                gc = line.startswith("gc ")
+                ended = int(fields["t4" if gc else "t1"])
                 if fields.get("cause") != "exit" and ended > churn_at:
-                    last = int(fields["objs_after"])
+                    last = (int(fields["objs_after"]),
+                            int(fields["bytes_after" if gc else "bytes_live"]))
     return last
+
+
+def stage_ps9(prog):
+    # PS9: the rounds of PS8, on a server with the GC trace of the VM. After
+    # the clients go and large garbage makes the collector run, it checks two
+    # things. The live OBJECT count is the baseline of the server, not 600000
+    # channels: the channels themselves (the maps, the per-channel tables and
+    # the strings) are not kept. The live BYTES are near the baseline too: a
+    # hash table that held the channels (the subscribers Map, the intern
+    # table) gives its buckets back when its keys go (#1343).
+    #
+    # The probe reads only a record that ends after the churn: a cycle that
+    # starts before the churn and ends after it counts, as its live count is
+    # read at its end. A leak can keep the collector from running after the
+    # churn, so the probe sends up to PS9_EXTRA_BATCHES more batches of
+    # PS9_BATCH SET commands until such a record exists. When there is still
+    # none, both cases fail with "no collection record after the churn and
+    # 500000 more SET commands". A server that never collects keeps the
+    # garbage of all 650000 SET commands (150000 and 500000 more): about 0.8
+    # KB for each command, not 8000 bytes, and 1.0 GB from the churn. Its
+    # peak RSS is then about 1.5 GB (measured with the stw threshold raised
+    # so that it never runs).
+    trace = tempfile.NamedTemporaryFile(prefix="loxpp-redis-gc-", suffix=".trace", delete=False)
+    trace.close()
+    srv = Server(prog, [], env={"LOXPP_GC_TRACE": trace.name})
+    names = ["local: PS9 the channels that no client has leave no live objects",
+             "local: PS9 the tables of the channels that no client has give back their bytes"]
+    churn_at = None
+    try:
+        if aof_started(srv, names):
+            for cyc in range(3):
+                c = Client(srv.port)
+                c.sock.settimeout(60)
+                c.send_raw(encode("SUBSCRIBE", *["c%d-%d" % (cyc, i) for i in range(200000)]))
+                for _ in range(200000):
+                    c.read()
+                c.close()
+                wait_count(srv, "c%d-199999" % cyc, 0, seconds=20)
+            churn_at = time.monotonic_ns()
+            c = Client(srv.port)
+            c.sock.settimeout(60)
+            big = "v" * 8000
+            for _ in range(150000):
+                c.call("SET", "churn", big)
+            # The leak raises the threshold of the next collection, so more
+            # SET commands may be needed: send bounded batches until a record
+            # after the churn exists, up to PS9_EXTRA_BATCHES batches.
+            extra = 0
+            while extra < PS9_EXTRA_BATCHES and ps9_last_record(trace.name, churn_at) is None:
+                for _ in range(PS9_BATCH):
+                    c.call("SET", "churn", big)
+                extra += 1
+            print("       measured: %d extra batches of %d SET commands" % (extra, PS9_BATCH))
+            c.close()
+    finally:
+        srv.stop()
+    if churn_at is not None:
+        last = ps9_last_record(trace.name, churn_at)
+        print("       measured: live objects and bytes at the last collection after the churn %r" % (last,))
+        none = ("no collection record after the churn and %d more SET commands"
+                % (PS9_BATCH * PS9_EXTRA_BATCHES))
+        check(names[0], last is not None and last[0] < PS9_OBJECT_LIMIT,
+              none if last is None
+              else "%d live objects, the limit is %d" % (last[0], PS9_OBJECT_LIMIT))
+        check(names[1], last is not None and last[1] < PS9_BYTES_LIMIT,
+              none if last is None
+              else "%d live bytes, the limit is %d" % (last[1], PS9_BYTES_LIMIT))
+    os.unlink(trace.name)
 
 
 def stages_pubsub_limits(prog):
@@ -5317,71 +5394,14 @@ def stages_pubsub_limits(prog):
                 rss.append(rss_kib(srv.proc.pid) // 1024)
             print("       measured: RSS in MB after each round %r" % rss)
             # Without the drop of empty channels the growth from round 2 to
-            # round 5 is 380-470 MB; with it, 150-210 MB (the GC keeps some
-            # garbage; the baseline heap moves the GC points).
+            # round 5 is 380-470 MB; with it, the RSS stays flat after round
+            # 2 (219 to 215 MB in one run), because the hash tables that held
+            # the channels give back their buckets (#1343).
             check(name, rss[4] - rss[1] < 300, repr(rss))
     finally:
         srv.stop()
 
-    # PS9: the same rounds, on a server with the GC trace of the VM. It shows
-    # that the channels themselves (the maps, the per-channel tables and the
-    # strings) are not kept: after the clients go and large garbage makes the
-    # collector run, the live OBJECT count is the baseline of the server, not
-    # 600000 channels. It does not bound the live bytes: a hash table keeps
-    # its capacity after its keys go (#1343), so the bytes still grow with the
-    # rounds. The probe reads only a record that ends after the churn: a
-    # cycle that starts before the churn and ends after it counts, as its
-    # live count is read at its end. The end time is t4 in a "gc" line and t1
-    # in a "cycle" line. A leak can keep the collector from running after the
-    # churn, so the probe sends up to PS9_EXTRA_BATCHES more batches of
-    # PS9_BATCH SET commands until such a record exists. When there is still
-    # none, the case fails with "no collection record after the churn and
-    # 500000 more SET commands". A server that never collects keeps the
-    # garbage of all 650000 SET commands (150000 and 500000 more): about 0.8
-    # KB for each command, not 8000 bytes, and 1.0 GB from the churn. Its
-    # peak RSS is then about 1.5 GB (measured with the stw threshold raised
-    # so that it never runs).
-    trace = tempfile.NamedTemporaryFile(prefix="loxpp-redis-gc-", suffix=".trace", delete=False)
-    trace.close()
-    srv = Server(prog, [], env={"LOXPP_GC_TRACE": trace.name})
-    name = "local: PS9 the channels that no client has leave no live objects"
-    churn_at = None
-    try:
-        if aof_started(srv, [name]):
-            for cyc in range(3):
-                c = Client(srv.port)
-                c.sock.settimeout(60)
-                c.send_raw(encode("SUBSCRIBE", *["c%d-%d" % (cyc, i) for i in range(200000)]))
-                for _ in range(200000):
-                    c.read()
-                c.close()
-                wait_count(srv, "c%d-199999" % cyc, 0, seconds=20)
-            churn_at = time.monotonic_ns()
-            c = Client(srv.port)
-            c.sock.settimeout(60)
-            big = "v" * 8000
-            for _ in range(150000):
-                c.call("SET", "churn", big)
-            # The leak raises the threshold of the next collection, so more
-            # SET commands may be needed: send bounded batches until a record
-            # after the churn exists, up to PS9_EXTRA_BATCHES batches.
-            extra = 0
-            while extra < PS9_EXTRA_BATCHES and ps9_last_objects(trace.name, churn_at) is None:
-                for _ in range(PS9_BATCH):
-                    c.call("SET", "churn", big)
-                extra += 1
-            print("       measured: %d extra batches of %d SET commands" % (extra, PS9_BATCH))
-            c.close()
-    finally:
-        srv.stop()
-    if churn_at is not None:
-        last = ps9_last_objects(trace.name, churn_at)
-        print("       measured: live objects at the last collection after the churn %r" % last)
-        check(name, last is not None and last < PS9_OBJECT_LIMIT,
-              "no collection record after the churn and %d more SET commands"
-              % (PS9_BATCH * PS9_EXTRA_BATCHES) if last is None
-              else "%d live objects, the limit is %d" % (last, PS9_OBJECT_LIMIT))
-    os.unlink(trace.name)
+    stage_ps9(prog)
 
     # PS2: the soft limit, with a soft time of 2 s.
     srv = Server(prog, ["--pubsub-soft-seconds", "2"])
