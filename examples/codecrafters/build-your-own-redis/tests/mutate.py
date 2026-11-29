@@ -73,10 +73,13 @@ def owner_alive(d):
     """
     try:
         fd = os.open(os.path.join(d, LOCK_NAME), os.O_RDWR)
-    except PermissionError:
-        return True
+    except FileNotFoundError:
+        return False  # the run that made d never took its lock
     except OSError:
-        return False  # no lock file: the run that made d never took its lock
+        # A lock that this run cannot read is not one that it can judge: an
+        # ended run leaves a directory for the next run, which is cheap, and a
+        # live run that loses its directory is not.
+        return True
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return False  # the lock was free, so its owner has ended
