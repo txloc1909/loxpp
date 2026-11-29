@@ -179,6 +179,34 @@ void ValueArray::write(Value value) {
     m_count++;
 }
 
+namespace {
+
+// The finalizer of MurmurHash3 (fmix64). Each input bit changes about half
+// of the output bits. A map takes its bucket from the low bits of the hash
+// and probes linearly, so a key set whose low bits do not vary would share
+// one run of buckets, and each insert would cost O(n) probes. Whole-number
+// doubles have a zero low word, and Ints at a stride of 2^k have zero low
+// bits, so their raw bits must not be the hash.
+uint32_t mixHashBits(uint64_t k) {
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    k *= 0xc4ceb9fe1a85ec53ULL;
+    k ^= k >> 33;
+    return static_cast<uint32_t>(k);
+}
+
+} // namespace
+
+uint32_t hashNumber(Number n) {
+    if (n == 0.0) {
+        n = 0.0; // canonicalize -0.0 → +0.0
+    }
+    uint64_t bits;
+    std::memcpy(&bits, &n, sizeof bits);
+    return mixHashBits(bits);
+}
+
 uint32_t hashValue(const Value& v) {
     if (is<bool>(v)) {
         return as<bool>(v) ? 1231U : 1237U;
@@ -190,19 +218,12 @@ uint32_t hashValue(const Value& v) {
     // shared hash with the equal Number, because the two kinds are never equal
     // (docs/decisions/integer-kind.md, Equality, ordering and hashing).
     if (is<Int>(v)) {
-        const uint64_t bits = static_cast<uint64_t>(as<Int>(v));
-        return static_cast<uint32_t>(bits ^ (bits >> 32));
+        return mixHashBits(static_cast<uint64_t>(as<Int>(v)));
     }
     if (is<Obj*>(v)) {
         return static_cast<ObjString*>(as<Obj*>(v))->hash;
     }
-    Number n = as<Number>(v);
-    if (n == 0.0) {
-        n = 0.0; // canonicalize -0.0 → +0.0
-    }
-    uint64_t bits;
-    std::memcpy(&bits, &n, sizeof bits);
-    return static_cast<uint32_t>(bits ^ (bits >> 32));
+    return hashNumber(as<Number>(v));
 }
 
 bool isValidMapKey(const Value& v) {

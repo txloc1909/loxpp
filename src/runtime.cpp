@@ -3338,14 +3338,9 @@ std::optional<uint32_t> Runtime::hashMapKey(const Value& key,
             stopAtFrameCount));
         return std::nullopt;
     }
-    // Fold the Number to a bucket hash the same way hashValue() does, so two
-    // equal __hash__ results (including +0.0 and -0.0) share a bucket.
-    if (n == 0.0) {
-        n = 0.0;
-    }
-    uint64_t bits;
-    std::memcpy(&bits, &n, sizeof bits);
-    return static_cast<uint32_t>(bits ^ (bits >> 32));
+    // The fold of a Number key, so two equal __hash__ results (including
+    // +0.0 and -0.0) share a bucket.
+    return hashNumber(n);
 }
 
 bool Runtime::mapKeyEq(const Value& stored, const Value& lookup,
