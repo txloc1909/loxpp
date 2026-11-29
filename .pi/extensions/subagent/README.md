@@ -212,7 +212,9 @@ The watcher stops at the end of a normal run, so it does not close a window that
 keeps its window too: the watch settles before it signals, so a run whose own
 end lands in those two seconds is seen to have ended and is left alone. Only a
 run that is still alive after the settle is the stray the watch removes, held
-or not, and the settle is the width of the window that #1039 names.
+or not. The race this settles is about one process-state read wide, so two
+seconds covers it thousands of times over; a shorter settle would trade that
+margin for a shorter delay before an orphaned run ends.
 
 A shell function inherited from whatever started pi cannot change what the
 watch does. Every command it runs goes through `command`: a `tr` that prints
