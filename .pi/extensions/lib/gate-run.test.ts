@@ -366,8 +366,8 @@ test("the container ends when the parent dies", { timeout: 20000 }, async () => 
         `a removal of ${b.name} follows the gate, got: ${post.join(" | ")}`,
       );
     } finally {
-      proc.kill("SIGKILL");
       parent.kill("SIGKILL");
+      await endGroup(proc);
       await done;
     }
   });
@@ -385,8 +385,8 @@ test("a client that ignores SIGTERM still loses its container", { timeout: 20000
       await waitFor("the container to be removed", () => !fs.existsSync(b.marker));
       await waitFor("the client to end", () => !alive(clientPid));
     } finally {
-      proc.kill("SIGKILL");
       parent.kill("SIGKILL");
+      await endGroup(proc);
       await done;
     }
   });
@@ -406,7 +406,7 @@ test("an abort ends the run instead of waiting for it", { timeout: 20000 }, asyn
       assert.equal(fs.existsSync(b.marker), false, "the container is removed");
       assert.equal(alive(clientPid), false, "the client is gone");
     } finally {
-      proc.kill("SIGKILL");
+      await endGroup(proc);
       await done;
     }
   });
@@ -439,8 +439,8 @@ test("a parent pid that another process holds does not keep the gate alive", { t
       assert.equal(fs.existsSync(b.marker), false, "the container is removed");
       assert.equal(alive(parent.pid!), true, "the gate ended while the pid it watched still answered");
     } finally {
-      proc.kill("SIGKILL");
       parent.kill("SIGKILL");
+      await endGroup(proc);
       await done;
     }
   });
@@ -461,8 +461,8 @@ test("a container created after the first removal is still removed", { timeout: 
       await waitFor("the container to be removed", () => !fs.existsSync(b.marker));
       await waitFor("the client to end", () => !alive(clientPid));
     } finally {
-      proc.kill("SIGKILL");
       parent.kill("SIGKILL");
+      await endGroup(proc);
       await done;
     }
   });
@@ -483,7 +483,7 @@ test("an abort that lands before the container exists still ends it", { timeout:
       assert.equal(fs.existsSync(b.marker), false, "the container is removed");
       await waitFor("the client to end", () => !alive(clientPid));
     } finally {
-      proc.kill("SIGKILL");
+      await endGroup(proc);
       await done;
     }
   });
@@ -502,7 +502,7 @@ test("an abort still ends the run when the removal fails", { timeout: 20000 }, a
       assert.ok(Date.now() - started < 5000, "a failed removal does not hang the tool call");
       await waitFor("the client to end", () => !alive(clientPid));
     } finally {
-      proc.kill("SIGKILL");
+      await endGroup(proc);
       await done;
     }
   });
