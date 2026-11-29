@@ -22,6 +22,27 @@ export const GATE_IMAGES: Record<GateScope, string> = {
   qbe: "loxpp-dev-qbe",
 };
 
+/** The Dockerfile stage each scope's image comes from. */
+export const GATE_IMAGE_TARGETS: Record<GateScope, string> = {
+  native: "dev",
+  backend: "dev-managed",
+  qbe: "dev-qbe",
+};
+
+/** The command that builds one scope's image, as AGENTS.md's task loop does. */
+export function gateImageBuildCommand(scope: GateScope): string {
+  return `podman build --target ${GATE_IMAGE_TARGETS[scope]} -t ${GATE_IMAGES[scope]} .`;
+}
+
+/**
+ * The preflight failure for a missing image. The message carries the build
+ * command itself, from the scope: a node reads it from the tool result and
+ * does not have to find a document that names its image.
+ */
+export function missingImageMessage(scope: GateScope): string {
+  return `The ${GATE_IMAGES[scope]} image is missing. Run \`${gateImageBuildCommand(scope)}\`, then re-run the gate.`;
+}
+
 // A debug gate must configure from a cache that no other scope wrote, because
 // the debug preset and the release preset disagree about more than the build
 // type: release pins LOXPP_DEBUG_PRINT_CODE and LOXPP_DEBUG_TRACE_EXECUTION to

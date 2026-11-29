@@ -18,10 +18,11 @@ import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import test from "node:test";
 
-import { GATE_IMAGES, QBE_GATE_STEPS, gatePlan, qbeStepText } from "./gate-scopes.ts";
+import { GATE_IMAGES, GATE_IMAGE_TARGETS, QBE_GATE_STEPS, gateImageBuildCommand, gatePlan, missingImageMessage, qbeStepText } from "./gate-scopes.ts";
 
 const CI_PATH = path.join(import.meta.dirname, "../../../.github/workflows/ci.yml");
 const CI = readFileSync(CI_PATH, "utf8");
+const DOCKERFILE_PATH = path.join(import.meta.dirname, "../../../Dockerfile");
 
 interface CiStep {
   /** The step's `name:`, or its `uses:` when the step has no name. */
@@ -235,6 +236,42 @@ test("a debug scope discards any configure another scope wrote", () => {
   const firstCmake = lines.findIndex((line) => /\bcmake\b/.test(line));
   assert.notEqual(firstCmake, -1, "the native scope runs cmake");
   assert.ok(discard < firstCmake, "the build directory goes before any configure or build");
+});
+
+test("a missing image names the command that builds that scope's image", () => {
+  // A fresh QBE node's first gate run fails here. A pointer to a document that
+  // does not name its image leaves it to guess, so the message carries the
+  // command itself, and the test holds the command to the Dockerfile stage the
+  // image really comes from (#882).
+  const dockerfile = readFileSync(DOCKERFILE_PATH, "utf8");
+  const targets = (["native", "backend", "qbe"] as const).map((scope) => GATE_IMAGE_TARGETS[scope]);
+  assert.equal(
+    new Set(targets).size,
+    targets.length,
+    "two scopes build from one Dockerfile stage, so one of them gets the wrong toolchain",
+  );
+  for (const scope of ["native", "backend", "qbe"] as const) {
+    const target = GATE_IMAGE_TARGETS[scope];
+    const image = GATE_IMAGES[scope];
+    const command = gateImageBuildCommand(scope);
+    assert.equal(command, `podman build --target ${target} -t ${image} .`);
+    assert.match(dockerfile, new RegExp(`^FROM .* AS ${target}$`, "m"), `${scope}'s target is not a Dockerfile stage`);
+
+    const message = missingImageMessage(scope);
+    assert.ok(message.includes(image), `${scope}'s message does not name its own image`);
+    assert.ok(message.includes(command), `${scope}'s message does not name the command that builds its image`);
+    for (const other of ["native", "backend", "qbe"] as const) {
+      if (other === scope) continue;
+      // Named as a whole image, not as a prefix: loxpp-dev-env is a prefix of
+      // loxpp-dev-env-managed.
+      const otherImage = GATE_IMAGES[other];
+      assert.doesNotMatch(
+        message,
+        new RegExp(`(^|[^A-Za-z0-9_-])${otherImage}($|[^A-Za-z0-9_-])`),
+        `${scope}'s message names ${other}'s image`,
+      );
+    }
+  }
 });
 
 test("the other scopes keep the image and the differential line they had", () => {

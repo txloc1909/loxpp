@@ -51,7 +51,7 @@ import {
 } from "./lib/mode-policy.ts";
 import { buildGateScript, gateContainerName, gateFailureNote, gateRunArgv } from "./lib/gate-run.ts";
 import { parentStartTime } from "./lib/parent-identity.ts";
-import { GATE_SCOPES, gatePlan, type GateScope } from "./lib/gate-scopes.ts";
+import { GATE_SCOPES, gatePlan, missingImageMessage, type GateScope } from "./lib/gate-scopes.ts";
 
 // Human opt-in switch. false (default) keeps the /goal approval gate; true hands
 // the approval decision to the agent for /goal. A per-command --handoff /
@@ -250,7 +250,7 @@ async function gatePreflight(
   if (imageCheck.code !== 0) {
     return {
       ok: false,
-      output: `The ${image} image is missing. Build it first (see AGENTS.md task loop), then re-run the gate.`,
+      output: missingImageMessage(scope),
     };
   }
   return { ok: true, output: "" };
