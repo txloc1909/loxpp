@@ -53,11 +53,10 @@ const CHILD_START_TIMEOUT_MS = 30_000;
  */
 const SLOW_START_S = 9;
 /**
- * How late a `ps` start can be, in the tests that prove a read's limit. It only
- * has to outlast the limit the read would otherwise keep: the 2 s that
- * `startTimeOf` gives its call, or the wait that a process-state read feeds. A
- * read that kept its old limit returns no answer, or a late one, while a read
- * with the right limit gives the token or no letter.
+ * How late a `ps` start can be, in the tests that prove the start-time read's
+ * allowance. It only has to outlast the limit `startTimeOf` gives its `ps` call,
+ * which is a bound on a launch, not on a host: a read that kept that limit
+ * returns no answer while this one gives the token.
  */
 const SLOW_PS_S = 3;
 /**
@@ -70,6 +69,17 @@ const PS_READ_PROBE_MS = 500;
  * end: the run it passes starts no child, so the file can never arrive.
  */
 const LIMIT_PROBE_MS = 200;
+/**
+ * The three numbers of the probe that reads a process state. The wait lasts
+ * `STATE_PROBE_MS`, its check spends `STATE_PROBE_DELAY_MS` before the read,
+ * and the fake `ps` answers `STATE_PROBE_PS_S` later. The ps delay is longer
+ * than what is left of the wait when the read starts, and shorter than the
+ * whole wait, so a read that kept the whole wait takes the late answer as a
+ * success, and a read that keeps what is left gives no letter.
+ */
+const STATE_PROBE_MS = 600;
+const STATE_PROBE_DELAY_MS = 500;
+const STATE_PROBE_PS_S = 0.3;
 /**
  * Every wait, and every `ps` read, draws on this budget, so their sum cannot
  * exceed it. A read of a process state takes what is left of the wait it feeds,
@@ -326,24 +336,27 @@ async function stopRun(run: ChildProcess, timeoutMs: number): Promise<void> {
 }
 
 /**
- * What is left of the wait that is reading a process state, in ms, or 0 outside
- * a wait. `waitFor` publishes it before each check and clears it after, so the
- * read inside a check can never outlast the wait that asked for it, and no call
- * site names a limit of its own.
+ * The instant the wait that is reading a process state ends, in ms since the
+ * epoch, or 0 outside a wait. `waitFor` publishes its own deadline before each
+ * check and clears it after, so a read inside a check takes what is left of
+ * that wait when the read starts, and no call site names a limit of its own.
+ * The file runs one wait at a time, so one slot serves every read.
  */
-let stateReadMs = 0;
+let stateDeadline = 0;
 
 /**
  * The first letter of the process state: `Z` for an exited process, or none when
  * the read gives no answer.
  *
- * The read takes what is left of the wait that asked for it. A `ps` that hangs
- * then gives no letter instead of blocking the event loop past that wait, and
- * the wait's own limit ends the loop with the read it names.
+ * The read takes what is left of the wait that asked for it, measured when the
+ * read starts. A `ps` that hangs then gives no letter instead of blocking the
+ * event loop past that wait, and the wait's own limit ends the loop with the
+ * read it names.
  */
 function state(pid: number): string {
-  assert.ok(stateReadMs > 0, "a read of a process state needs the wait that feeds it, and none is running");
-  const out = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: stateReadMs }).stdout;
+  assert.ok(stateDeadline > 0, "a read of a process state needs the wait that feeds it, and none is running");
+  const timeoutMs = Math.max(1, stateDeadline - Date.now());
+  const out = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: timeoutMs }).stdout;
   return (out ?? "").trim().slice(0, 1);
 }
 
@@ -369,11 +382,11 @@ async function waitFor(what: string, check: () => Promise<boolean> | boolean, ti
   const until = Date.now() + timeoutMs;
   for (;;) {
     let ready: boolean;
-    stateReadMs = Math.max(1, until - Date.now());
+    stateDeadline = until;
     try {
       ready = await check();
     } finally {
-      stateReadMs = 0;
+      stateDeadline = 0;
     }
     if (ready) return;
     if (Date.now() >= until) assert.fail(`timed out waiting for ${what}`);
@@ -1388,20 +1401,29 @@ processTest("a ps that answers a process state late does not outlast the wait th
     // A `ps` that answers `Z` late is what a starved host looks like to this
     // read. A read that could outlast its wait would take that answer as the
     // zombie the wait asked for, and the wait would pass on an answer that
-    // arrived after its own limit. The read takes what is left of the wait, so
-    // it gives no letter, and the wait fails with the read it names.
+    // arrived after its own limit. The check spends time before the read, so a
+    // read that kept the whole wait still has it when the answer arrives; the
+    // read takes what is left, gives no letter, and the wait fails with the
+    // read it names.
     const bin = path.join(dir, "bin");
     await fs.promises.mkdir(bin);
     await fs.promises.writeFile(
       path.join(bin, "ps"),
-      ["#!/bin/sh", `command sleep ${SLOW_PS_S}`, "command printf 'Z\\n'", ""].join("\n"),
+      ["#!/bin/sh", `command sleep ${STATE_PROBE_PS_S}`, "command printf 'Z\\n'", ""].join("\n"),
       { mode: 0o700 },
     );
     const before = process.env.PATH;
     process.env.PATH = `${bin}:${before}`;
     try {
       await assert.rejects(
-        waitFor("the state to become a zombie", () => /^Z/.test(state(process.pid)), LIMIT_PROBE_MS),
+        waitFor(
+          "the state to become a zombie",
+          async () => {
+            await new Promise((resolve) => setTimeout(resolve, STATE_PROBE_DELAY_MS));
+            return /^Z/.test(state(process.pid));
+          },
+          STATE_PROBE_MS,
+        ),
         /timed out waiting for the state to become a zombie/,
         "the late answer does not end the wait as a success",
       );
