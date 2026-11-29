@@ -45,7 +45,12 @@ case "$1" in
     # signs in its environment would give this shell those two characters
     # instead of its pid, and the tests that watch the client end would then
     # wait on a value that is not a pid.
-    printf '%s\\n' "$$" > "$FAKE_PIDFILE"
+    #
+    # The rename is what makes the file's existence mean that the pid has
+    # landed: a case waits for this file to appear and then reads it, so a file
+    # that existed while it was still empty would fail that read at random.
+    printf '%s\\n' "$$" > "$FAKE_PIDFILE.new"
+    mv "$FAKE_PIDFILE.new" "$FAKE_PIDFILE"
     : > "$FAKE_MARKER"
     printf '%s\\n' "\${FAKE_OUT:-gate output}"
     [ -n "\${FAKE_IGNORE_TERM:-}" ] && trap '' TERM
