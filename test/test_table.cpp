@@ -3,11 +3,15 @@
 #include <algorithm>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "memory_manager.h"
 #include "object.h"
+#include "stw_collector.h"
 #include "table.h"
 #include "value.h"
 
@@ -525,20 +529,85 @@ TEST(TableCapacityTest, AMovingWindowOfKeysKeepsTheCapacityBounded) {
     }
 }
 
-// The sweep removes dead Strings from the intern table and must not
-// allocate there, so the table shrinks at its next insert. Without that,
-// its buckets stay sized for every String that was ever live.
-TEST(TableCapacityTest, TheInternTableGivesBackTheBucketsOfDeadStrings) {
+// Table::del never allocates (the collector removes from the intern table in
+// the sweep), so a table that removals left sparse shrinks at its next insert.
+TEST(TableCapacityTest, ATableThatRemovalsLeftSparseShrinksAtTheNextInsert) {
     MemoryManager mm;
-    mm.collectGarbage();
-    const std::size_t base = mm.bytesAllocated;
+    Table t{VmAllocator<Entry>{&mm}};
+    std::vector<ObjString*> keys;
+    for (int i = 0; i < 10000; ++i) {
+        keys.push_back(rootedString(mm, "k" + std::to_string(i)));
+        t.set(keys.back(), Value{1.0});
+    }
+    for (int i = 10; i < 10000; ++i) {
+        ASSERT_TRUE(t.del(keys[i]));
+    }
+    ASSERT_EQ(t.capacity(), 16384);
+    t.set(rootedString(mm, "one more"), Value{1.0});
+    EXPECT_LE(t.capacity(), 128);
+    for (int i = 0; i < 10; ++i) {
+        Value out;
+        EXPECT_TRUE(t.get(keys[i], out));
+    }
+}
+
+// 200000 Strings that die, and a collection that removes them from the
+// intern table. A collection inside the loop (LOXPP_STRESS_GC, or a
+// threshold) would keep the table small, so none runs there.
+static void makeDeadStrings(MemoryManager& mm) {
+    const bool stress = mm.pollState().stress;
+    mm.pollState().stress = false;
+    mm.pollState().pollAt = ~std::size_t{0};
     for (int i = 0; i < 200000; ++i) {
         mm.makeString("short" + std::to_string(i));
     }
     mm.collectGarbage();
-    ObjString* next = rootedString(mm, "next");
-    // The table holds one live String now; its buckets for the Strings that
-    // died would be 64 KiB or more.
+    mm.pollState().stress = stress;
+}
+
+// After the collection, a lookup that finds a String that stays shrinks the
+// intern table: a program that makes no new String must still get the
+// buckets of the dead ones back. Each overload of makeString that looks up.
+static void expectALookupShrinks(
+    const std::function<ObjString*(MemoryManager&)>& lookUpKeep) {
+    MemoryManager mm;
+    ObjString* keep = rootedString(mm, "keep");
+    mm.collectGarbage();
+    const std::size_t base = mm.bytesAllocated;
+    makeDeadStrings(mm);
+    ASSERT_GT(mm.bytesAllocated, base + 64 * 1024) << "the table is small";
+    EXPECT_EQ(lookUpKeep(mm), keep);
     EXPECT_LT(mm.bytesAllocated, base + 64 * 1024);
-    EXPECT_EQ(mm.findString("next"), next);
+}
+
+TEST(TableCapacityTest, ALookupByAStringViewShrinksTheInternTable) {
+    expectALookupShrinks([](MemoryManager& mm) {
+        return mm.makeString(std::string_view{"keep"});
+    });
+}
+
+TEST(TableCapacityTest, ALookupByALoxStringShrinksTheInternTable) {
+    expectALookupShrinks([](MemoryManager& mm) {
+        return mm.makeString(LoxString{"keep", VmAllocator<char>{&mm}});
+    });
+}
+
+// The shrink allocates, but a lookup that finds its String has never
+// collected: a caller may hold an object that is not rooted across it. With
+// a collection at each allocation, the lookup must still not collect.
+TEST(TableCapacityTest, TheShrinkOnALookupDoesNotCollect) {
+    MemoryManager mm;
+    std::unique_ptr<Collector> old =
+        mm.swapCollector(std::make_unique<StwCollector>(mm, mm.pollState(), 0));
+    const bool stress = mm.pollState().stress;
+    ObjString* keep = rootedString(mm, "keep");
+    makeDeadStrings(mm);
+    const std::size_t big = mm.bytesAllocated;
+    mm.pollState().stress = true;
+    const std::size_t collections = mm.collectionCount();
+    EXPECT_EQ(mm.makeString("keep"), keep);
+    EXPECT_EQ(mm.collectionCount(), collections);
+    EXPECT_LT(mm.bytesAllocated, big) << "no shrink";
+    mm.pollState().stress = stress;
+    mm.swapCollector(std::move(old));
 }
