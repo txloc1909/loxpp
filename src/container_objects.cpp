@@ -116,6 +116,9 @@ bool ObjMap::mapDel(const Value& key) {
     // Count only a real erase: a miss leaves iteration valid.
     if (removed) {
         ++version;
+        // After the barrier and the removal: the shrink can collect, and the
+        // removed entry is then no longer part of the snapshot.
+        m_map.shrinkIfSparse();
     }
     return removed;
 }
@@ -172,5 +175,6 @@ bool ObjMap::mapDelHashed(const Value& key, uint32_t hash, const KeyEq& eq,
     }
     m_map.removeAt(existing);
     ++version;
+    m_map.shrinkIfSparse();
     return true;
 }

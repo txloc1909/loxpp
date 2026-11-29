@@ -35,7 +35,8 @@ ObjString* Table::findString(const char* chars, int length,
         return nullptr;
     }
     int cap = m_map.capacity();
-    // cap is a power of two (see CoreHashMap::grow): modulo reduces to a mask.
+    // cap is a power of two (see CoreHashMap::capacityFor): modulo reduces to
+    // a mask.
     uint32_t index = hash & (static_cast<uint32_t>(cap) - 1);
     for (;;) {
         const Entry* entry = m_map.entryAt(index);
