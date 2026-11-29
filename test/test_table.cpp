@@ -537,7 +537,8 @@ TEST(TableCapacityTest, TheInternTableGivesBackTheBucketsOfDeadStrings) {
     }
     mm.collectGarbage();
     ObjString* next = rootedString(mm, "next");
-    // The table of 200000 Strings has 524288 buckets of 16 bytes (8 MiB).
+    // The table holds one live String now; its buckets for the Strings that
+    // died would be 64 KiB or more.
     EXPECT_LT(mm.bytesAllocated, base + 64 * 1024);
     EXPECT_EQ(mm.findString("next"), next);
 }
