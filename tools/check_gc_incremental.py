@@ -101,7 +101,7 @@ WRITE_HINT = ("A write of the trace can have failed. If the disk or the user "
               "quota is full, set TMPDIR to a directory with more space")
 
 
-def read_trace(path):
+def read_trace(path, stderr):
     """The records of the trace at path, from gc_report.parse_records.
 
     Fails if there is no trace, if it does not end with a newline, or if it
@@ -111,21 +111,25 @@ def read_trace(path):
     cut. A trace can pass here with records that are missing: a write that
     stops at the end of a line, or a failed write before a good one, can
     leave no line that is damaged. Only the VM can see such a failure.
+
+    Each failure shows stderr, the stderr of the run: the VM says there why
+    it cannot open a trace.
     """
+    said = f"stderr {stderr[:300]!r}"
     try:
         with open(path, "rb") as f:
             size = f.seek(0, os.SEEK_END)
             f.seek(max(size - 1, 0))
             last = f.read(1)
     except FileNotFoundError:
-        fail(f"no trace file {path}")
+        fail(f"no trace file {path}, {said}")
     if last != b"\n":
         fail(f"the trace {path} is cut: it stops at {size} bytes, not at the "
-             f"end of a line. {WRITE_HINT}")
+             f"end of a line. {WRITE_HINT}, {said}")
     try:
         return gc_report.parse_records(path)
     except ValueError as exc:
-        fail(f"the trace does not parse: {exc}. {WRITE_HINT}")
+        fail(f"the trace does not parse: {exc}. {WRITE_HINT}, {said}")
 
 
 @contextlib.contextmanager
@@ -143,7 +147,7 @@ def traced_run(binary, prog, env_extra, trace, cwd):
         fail(f"{os.path.basename(prog)} {env_extra} with a trace: exit "
              f"{r.returncode}, stdout {r.stdout[:200]!r}, "
              f"stderr {r.stderr[:300]!r}")
-    records = read_trace(trace)
+    records = read_trace(trace, r.stderr)
     try:
         yield r, records
     finally:
@@ -510,8 +514,9 @@ def check_dead_heap(binary, work):
                 fail(f"dead_heap.lox: stdout {r.stdout[:200]!r} (reference "
                      f"{ref.stdout[:200]!r}), stderr {r.stderr[:200]!r}")
             if not os.path.exists(trace + ".w1"):
-                fail("dead_heap.lox: the worker wrote no trace")
-            worker = read_trace(trace + ".w1")
+                fail("dead_heap.lox: the worker wrote no trace, "
+                     f"stderr {r.stderr[:300]!r}")
+            worker = read_trace(trace + ".w1", r.stderr)
             # The probe has a dead heap only when the worker ran its exit
             # collection.
             if not any(c["cause"] == "exit" for c in worker["cycles"]):
