@@ -4,6 +4,8 @@
 #include "memory_manager.h"
 #include "test_harness.h"
 #include <gtest/gtest.h>
+#include <string>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // Map literals
@@ -650,26 +652,40 @@ static int countRendered(const std::string& out, const std::string& name) {
     return n;
 }
 
-// A key whose __str__ removes 1000 keys of the Map that is printed. Each key
-// that stays must render once. A shrink during the walk would move the keys
-// that the walk had not reached, and they would not render (or render
-// twice). Three Maps put the key K at three other buckets.
+// A key whose __str__ removes 1000 keys of the Map that is printed, and in
+// the second set of Maps then inserts one key. Each key that stays must
+// render once. A shrink during the walk, at the removal or at the insert
+// that follows it, would move the keys that the walk had not reached, and
+// they would not render (or render twice). Whether a shrink loses a key
+// depends on the bucket of K, so each set has eight Maps that put K at other
+// buckets.
 TEST(MapPrint, AStrThatRemovesKeysOfThePrintedMapRendersEachKeyThatStays) {
+    const long long hashes[] = {7, 1234567, -99, 42, 100003, 31337, 5, 271828};
+    std::string prints;
+    std::vector<std::string> names;
+    for (const char* add : {"false", "true"}) {
+        for (long long hk : hashes) {
+            names.push_back("s" + std::to_string(names.size()));
+            prints += "var " + names.back() + " = str(build(" +
+                      std::to_string(hk) + ", " + add + "));\n";
+        }
+    }
     VMTestHarness h;
-    ASSERT_EQ(h.run(R"(
+    ASSERT_EQ(h.run(std::string(R"(
         class K {
-            init(h) { this.h = h; this.m = nil; }
+            init(h, add) { this.h = h; this.add = add; this.m = nil; }
             __hash__() { return this.h; }
             __eq__(other) { return false; }
             __str__() {
                 var i = 0;
                 while (i < 1000) { this.m.del("gone" + str(i)); i = i + 1; }
+                if (this.add) { this.m["added"] = 1; }
                 return "K";
             }
         }
-        fun build(h) {
+        fun build(h, add) {
             var m = {};
-            var k = K(h);
+            var k = K(h, add);
             k.m = m;
             var i = 0;
             while (i < 1000) { m["gone" + str(i)] = i; i = i + 1; }
@@ -678,12 +694,9 @@ TEST(MapPrint, AStrThatRemovesKeysOfThePrintedMapRendersEachKeyThatStays) {
             m[k] = "v";
             return m;
         }
-        var s1 = str(build(7));
-        var s2 = str(build(1234567));
-        var s3 = str(build(-99));
-    )"),
+    )") + prints),
               InterpretResult::OK);
-    for (const char* name : {"s1", "s2", "s3"}) {
+    for (const std::string& name : names) {
         const std::string out = h.getGlobalStr(name);
         EXPECT_EQ(countRendered(out, "K"), 1) << name;
         for (int i = 0; i < 50; ++i) {
