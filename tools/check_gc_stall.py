@@ -112,11 +112,12 @@ def main():
     if len(sys.argv) != 2:
         print(__doc__, file=sys.stderr)
         return 2
-    binary = sys.argv[1]
-    require_runner(binary)
+    require_runner(sys.argv[1])
     if os.environ.get("LOXPP_EXEC_TRACE_ENABLED") == "1":
         print("skipped: build traces execution")
         return 125
+    # Each run starts in a temporary directory, where a relative path fails.
+    binary = os.path.abspath(sys.argv[1])
     with tempfile.TemporaryDirectory() as d:
         trace, stalls = run(binary, d, "all", 0)
         kinds = {k for k, _, _ in stalls}
