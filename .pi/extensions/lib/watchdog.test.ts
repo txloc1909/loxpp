@@ -867,6 +867,20 @@ processTest("the arguments a run takes carry the parent's start time within the 
   });
 });
 
+processTest("the zone search draws every read on the limit it is handed", async (_left, startLeft) => {
+  await withTempDir(async (dir) => {
+    // The search reads once for UTC and once for each zone it tries, and each
+    // read is handed the allowance of its caller. This stand-in answers the
+    // first two reads later than the 2 s default that bounds a launch, so a
+    // read that kept that default gives no answer and names the zone it was
+    // reading: the search fails here, and the mutation is the one this case
+    // exists for. The `TZ` of each read is the stand-in's, not the search's, so
+    // the late answer still names a real zone.
+    const zone = await withSlowPs(dir, "slow-zone", () => differingZone(process.pid, startLeft), 2);
+    assert.equal(zone, DIFFERING_ZONE, "the late answers name the same zone as the search at load time");
+  });
+});
+
 processTest("a ps that gives no answer names the read that gave it", async () => {
   await withTempDir(async (dir) => {
     // A `ps` that is not installed, or one that a policy stops, answers
