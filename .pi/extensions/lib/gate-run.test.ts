@@ -231,14 +231,44 @@ const calls = async (b: Box): Promise<string[]> => (await readOr(b.log)).trim().
 
 function wrapper(b: Box, parentPid: number): ChildProcess {
   // The two arguments production passes: the pid, and its start time, which
-  // makes a pid the kernel handed to another process read as a dead parent.
-  const proc = spawn("/bin/sh", ["-c", b.script, "loxpp-gate", String(parentPid), startTimeOf(parentPid)], {
+  // makes a pid the kernel handed to another process read as a dead parent. A
+  // `ps` that gives no answer would leave the wrapper comparing two empty
+  // tokens, which is the check turned off, so that failure is named here.
+  const start = startTimeOf(parentPid, TIMEOUT_MS);
+  assert.notEqual(start, "", `ps gave no answer for the start time of pid ${parentPid}`);
+  const proc = spawn("/bin/sh", ["-c", b.script, "loxpp-gate", String(parentPid), start], {
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
     env: b.env,
   });
   b.procs.push(proc);
   return proc;
+}
+
+/**
+ * A `ps` on the wrapper's `PATH` that answers the parent pid's start time with
+ * another process's, and the real `ps` for every other question the watch asks.
+ * A pid that the kernel handed to a stranger looks like this to the watch: it
+ * answers `kill -0`, and its state is a live process's state, so only the
+ * start-time comparison can read the parent as gone.
+ */
+async function otherStartPs(b: Box, parentPid: number): Promise<void> {
+  const other = "Mon Jan  1 00:00:00 2001";
+  const bin = path.join(b.dir, "psbin");
+  await fs.promises.mkdir(bin);
+  await fs.promises.writeFile(
+    path.join(bin, "ps"),
+    [
+      "#!/bin/sh",
+      'case "$*" in',
+      `  *"-o lstart= -p ${parentPid}"*) command printf '%s\\n' ${shellQuote(other)}; exit 0 ;;`,
+      "esac",
+      'exec /bin/ps "$@"',
+      "",
+    ].join("\n"),
+    { mode: 0o700 },
+  );
+  b.env = { ...b.env, PATH: `${bin}:${b.env.PATH}` };
 }
 
 async function finish(proc: ChildProcess): Promise<{ code: number | null; stdout: string; stderr: string }> {
@@ -365,6 +395,40 @@ test("an abort ends the run instead of waiting for it", { timeout: 20000 }, asyn
       assert.equal(alive(clientPid), false, "the client is gone");
     } finally {
       proc.kill("SIGKILL");
+      await done;
+    }
+  });
+});
+
+test("a parent pid that another process holds does not keep the gate alive", { timeout: 20000 }, async () => {
+  await withBox({}, async (b) => {
+    const parent = standInParent(b);
+    await otherStartPs(b, parent.pid!);
+    const proc = wrapper(b, parent.pid!);
+    const done = finish(proc);
+    try {
+      // The stand-in parent answers `kill -0` and `ps -o stat=` for the whole
+      // test, so nothing but the start-time comparison can read it as a dead
+      // parent. A wrapper without that comparison polls for as long as it lives.
+      await waitFor("the wrapper to end", () => !alive(proc.pid!));
+      // The removal is held by the call log, not by the marker file: the watch
+      // reads the parent as gone at its first check, so the container can be
+      // created and removed between two polls of a marker that lives a few
+      // milliseconds. A wait on that marker fails at random when the code is
+      // right.
+      const log = await calls(b);
+      const runAt = log.findIndex((line) => line.startsWith("run"));
+      assert.ok(runAt >= 0, `the gate started a container, got: ${log.join(" | ")}`);
+      const post = log.slice(runAt + 1);
+      assert.ok(
+        post.some((line) => line.startsWith(`rm -f --time 0 ${b.name}`)),
+        `a removal of ${b.name} follows the gate, got: ${post.join(" | ")}`,
+      );
+      assert.equal(fs.existsSync(b.marker), false, "the container is removed");
+      assert.equal(alive(parent.pid!), true, "the gate ended while the pid it watched still answered");
+    } finally {
+      proc.kill("SIGKILL");
+      parent.kill("SIGKILL");
       await done;
     }
   });

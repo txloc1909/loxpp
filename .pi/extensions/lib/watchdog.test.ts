@@ -27,7 +27,7 @@ import { fileURLToPath } from "node:url";
 import { buildRunScript, closeWindowArgv } from "../subagent/kitty.ts";
 import { buildPrintScript } from "../subagent/print.ts";
 import { buildGateScript, gateRunArgv } from "./gate-run.ts";
-import { startTimeOf } from "./parent-identity.ts";
+import { START_TIMEOUT_MS, startTimeOf } from "./parent-identity.ts";
 import { PS_PROBE, shellQuote, WATCHDOG_MARKER } from "./watchdog.ts";
 
 /** Fast enough for a test, and still several real poll cycles. */
@@ -65,6 +65,13 @@ const SLOW_PS_S = 3;
  */
 const PS_READ_PROBE_MS = 500;
 /**
+ * How long a `ps` stand-in that never answers keeps its caller. It waits far
+ * longer than the limit `startTimeOf` gives its own call, so the read lasts
+ * that limit and not this wait: the elapsed time is what says which one ended
+ * it.
+ */
+const HANG_PS_S = 30;
+/**
  * A limit short enough to probe the end of a wait, in the test that forces that
  * end: the run it passes starts no child, so the file can never arrive.
  */
@@ -84,7 +91,10 @@ const STATE_PROBE_PS_S = 0.3;
  * Every wait, and every `ps` read, draws on this budget, so their sum cannot
  * exceed it. A read of a process state takes what is left of the wait it feeds,
  * so it can never outlast that wait. A read of the parent's start time takes the
- * start allowance, the same allowance a run's start draws on.
+ * start allowance, the same allowance a run's start draws on. One read keeps the
+ * default limit of `startTimeOf` on purpose: `a ps that never answers is cut off
+ * at the default limit` measures that limit, so its 2 s is the value under test
+ * and not a slot the budget can shrink.
  */
 const WAIT_BUDGET_MS = 90_000;
 
@@ -230,6 +240,28 @@ function differingZone(pid: number, psLeft: () => number): string | undefined {
   }
   return undefined;
 }
+
+/**
+ * The zone the watch test starts its run in, chosen once when this module
+ * loads, and the reason to skip that test when this host's zone database
+ * offers none.
+ *
+ * The choice is made here, not inside the test: a body that returned early on
+ * an undefined zone reported a pass with no assertion run, which is a check
+ * that cannot fail. `node --test` prints a `skip` reason instead, so a host
+ * that cannot run the test says so.
+ *
+ * This process's own start time stands for the parent's, because the zone
+ * decides the answer and not the pid: every zone `differingZone` tries has an
+ * offset that differs from UTC at any moment of the year. The reads draw on the
+ * host allowance rather than on a test's budget, because they run before any
+ * test starts, and a `ps` that gives no answer still names itself.
+ */
+const DIFFERING_ZONE = differingZone(process.pid, () => CHILD_START_TIMEOUT_MS);
+const NO_DIFFERING_ZONE: false | string =
+  DIFFERING_ZONE === undefined
+    ? "no zone in this host's zone database prints a start time that differs from UTC"
+    : false;
 
 /**
  * Run `read` with a `ps` on `PATH` that sleeps `SLOW_PS_S` before each of its
@@ -782,21 +814,18 @@ processTest("a parent token read in another time zone still names the same proce
     // kitty forwards a short list of environment keys, so a `TZ` that reaches
     // pi need not reach the window's script. `ps -o lstart=` answers in local
     // time, so both sides of the comparison set TZ=UTC; without that, a zone
-    // difference reads a live parent as dead. A host whose zone database cannot
-    // print a different answer cannot show the difference, and this test would
-    // prove nothing.
-    const zone = await withSlowPs(dir, "slow-zone", () => differingZone(parent.pid!, startLeft), 2);
-    if (zone === undefined) return;
-
+    // difference reads a live parent as dead. `DIFFERING_ZONE` is the zone that
+    // difference shows up in, and `NO_DIFFERING_ZONE` names a host without one
+    // instead of letting this body pass without an assertion.
     const script = spawn("/bin/sh", [scriptPath, String(parent.pid), start], {
       detached: true,
       stdio: "ignore",
-      env: { ...process.env, TZ: zone, KITTY_WINDOW_ID: "42" },
+      env: { ...process.env, TZ: DIFFERING_ZONE, KITTY_WINDOW_ID: "42" },
     });
     try {
       const childPid = await readPid(childPidFile, script, startLeft());
       await new Promise((resolve) => setTimeout(resolve, 300));
-      assert.equal(alive(childPid), true, `the run outlives its parent in ${zone}`);
+      assert.equal(alive(childPid), true, `the run outlives its parent in ${DIFFERING_ZONE}`);
       await killParent(parent);
       await waitFor("the child to end", () => !alive(childPid), left());
     } finally {
@@ -804,7 +833,7 @@ processTest("a parent token read in another time zone still names the same proce
       await stopRun(script, left());
     }
   });
-});
+}, NO_DIFFERING_ZONE);
 
 processTest("a ps that is slow to start still gives the parent's start time", async (left, startLeft) => {
   await withTempDir(async (dir) => {
@@ -835,6 +864,20 @@ processTest("the arguments a run takes carry the parent's start time within the 
     } finally {
       parent.kill("SIGKILL");
     }
+  });
+});
+
+processTest("the zone search draws every read on the limit it is handed", async (_left, startLeft) => {
+  await withTempDir(async (dir) => {
+    // The search reads once for UTC and once for each zone it tries, and each
+    // read is handed the allowance of its caller. This stand-in answers the
+    // first two reads later than the 2 s default that bounds a launch, so a
+    // read that kept that default gives no answer and names the zone it was
+    // reading: the search fails here, and the mutation is the one this case
+    // exists for. The `TZ` of each read is the stand-in's, not the search's, so
+    // the late answer still names a real zone.
+    const zone = await withSlowPs(dir, "slow-zone", () => differingZone(process.pid, startLeft), 2);
+    assert.equal(zone, DIFFERING_ZONE, "the late answers name the same zone as the search at load time");
   });
 });
 
@@ -874,6 +917,35 @@ processTest("a ps that gives no answer names the read that gave it", async () =>
       ),
       "the read that outlasts its limit names itself, with what ps reported",
     );
+  });
+});
+
+processTest("a ps that never answers is cut off at the default limit", async () => {
+  await withTempDir(async (dir) => {
+    // `parentStartTime` names no limit, and this read runs while a run is about
+    // to start, so `START_TIMEOUT_MS` is what a `ps` that hangs may cost that
+    // launch. This stand-in never answers, and without the option the read waits
+    // out its whole sleep, which the elapsed bound below catches.
+    const bin = path.join(dir, "bin");
+    await fs.promises.mkdir(bin);
+    await fs.promises.writeFile(path.join(bin, "ps"), ["#!/bin/sh", `exec sleep ${HANG_PS_S}`, ""].join("\n"), {
+      mode: 0o700,
+    });
+
+    const before = process.env.PATH;
+    process.env.PATH = `${bin}:${before}`;
+    try {
+      const began = Date.now();
+      assert.equal(startTimeOf(process.pid), "", "a ps that never answers gives no token");
+      const took = Date.now() - began;
+      assert.ok(took >= START_TIMEOUT_MS / 2, `the read waited ${took} ms, so the limit that bounds it is what ended it`);
+      assert.ok(
+        took < (HANG_PS_S * 1000) / 2,
+        `the read gave no answer after ${took} ms, and the stand-in waits ${HANG_PS_S} s`,
+      );
+    } finally {
+      process.env.PATH = before;
+    }
   });
 });
 
