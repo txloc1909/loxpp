@@ -28,8 +28,9 @@ A run also owns the directory that holds its mutants (#1337). A signal that
 reaches the cleanup of mutate.py leaves no run directory, and one that reaches
 no handler leaves one, whatever the number of mutations that were running:
 every case names a TMPDIR of its own and counts the directories of the runs in
-it. Two cases hold that directory directly:
+it. Three cases hold that directory directly:
 
+- a run that reaches its end leaves no directory;
 - two mutations at once, ended by a SIGKILL, leave the directory of the run
   and the directory of each of its mutations inside it, and not one directory
   per mutation;
@@ -93,6 +94,12 @@ server = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)"
 with open(os.environ["MUTATE_PROBE_PIDFILE"], "w") as f:
     f.write(str(server.pid))
 time.sleep(3600)
+'''
+
+# A suite that names the case of its mutation as failed and ends, so the
+# mutation is killed and the run reaches its end without a signal.
+STUB_KILL = '''#!/usr/bin/env python3
+print("FAIL stub: the mutation is killed")
 '''
 
 # A suite whose server runs before its watch starts, which is the window that a
@@ -501,6 +508,27 @@ def second_signal_case(first, second):
                 end_run(proc, [marker, suite, d])
 
 
+def normal_case():
+    """A run that reaches its end removes the directory of its run, so it leaves
+    no directory, as a run that a signal ended through the cleanup leaves none."""
+    with tempfile.TemporaryDirectory(prefix="mutprobe-") as d:
+        suite = write_script(d, "suite.py", STUB_KILL)
+        out = os.path.join(d, "mutate.out")
+        with open(out, "w") as log:
+            proc = start_mutate(d, suite, {"MUTATE_PROBE_MARKER": "unused"}, log)
+            try:
+                status = wait_status(proc)
+                check("a run that reaches its end: it exits with 0", status == 0,
+                      "status %r:\n%s" % (status, open(out).read()[-2000:]))
+                check("a run that reaches its end: it reports the kill",
+                      "killed stub" in open(out).read(), open(out).read()[-2000:])
+                dirs = run_dirs(d)
+                check("a run that reaches its end: no run directory is left",
+                      not dirs, "found %s" % (dirs,))
+            finally:
+                end_run(proc, [suite, d])
+
+
 def write_spec(d, names):
     """A mutation file for a run of more than one mutation at a time."""
     spec = os.path.join(d, "many.json")
@@ -621,6 +649,8 @@ def main():
     second_signal_case(signal.SIGTERM, signal.SIGINT)
     # One directory per run, and not one per mutation (#1337).
     many_case()
+    # A run that reaches its end leaves no directory either.
+    normal_case()
     # A run removes the directory of a run that ended.
     sweep_case()
     # The real suite, so that a dropped call of the watch in its main() fails.
