@@ -24,6 +24,13 @@ const CI_PATH = path.join(import.meta.dirname, "../../../.github/workflows/ci.ym
 const CI = readFileSync(CI_PATH, "utf8");
 const DOCKERFILE_PATH = path.join(import.meta.dirname, "../../../Dockerfile");
 
+/** One line of the job, without its indentation, with its number in ci.yml. */
+interface Line {
+  no: number;
+  indent: number;
+  text: string;
+}
+
 interface CiStep {
   /** The step's `name:`, or its `uses:` when the step has no name. */
   name: string;
@@ -31,13 +38,16 @@ interface CiStep {
   run: string | undefined;
 }
 
-/** The `qbe-toolchain` job's own text, up to the next top-level job key. */
-function qbeJob(): string {
+/** The `qbe-toolchain` job's own lines, up to the next top-level job key. */
+function qbeJob(): Line[] {
   const lines = CI.split("\n");
   const start = lines.findIndex((line) => /^ {2}qbe-toolchain:\s*$/.test(line));
   assert.notEqual(start, -1, "ci.yml has no qbe-toolchain job");
   const end = lines.findIndex((line, i) => i > start && /^ {2}[A-Za-z0-9_-]+:\s*$/.test(line));
-  return lines.slice(start, end === -1 ? undefined : end).join("\n");
+  return lines
+    .slice(start, end === -1 ? undefined : end)
+    .map((raw, i) => ({ no: start + i + 1, indent: raw.length - raw.trimStart().length, text: raw.trim() }))
+    .filter((line) => line.text !== "" && !line.text.startsWith("#"));
 }
 
 /**
@@ -60,45 +70,91 @@ const STEP_KEYS = new Set([
   "timeout-minutes",
 ]);
 
+/** A block scalar's header: `|`, `>-`, `|2`, and so on. */
+const BLOCK_HEADER = /^[|>][+-]?\d*$/;
+
+/** One key of a step, with the value lines under it. */
+interface StepKey {
+  name: string;
+  /** The value on the key's own line. */
+  inline: string;
+  /** The lines below the key, indented deeper than it. */
+  below: string[];
+}
+
+/** A key's whole value, in whichever form the YAML wrote it. */
+function keyValue(key: StepKey): string {
+  const lines = BLOCK_HEADER.test(key.inline) ? key.below : [key.inline, ...key.below];
+  return lines.map((line) => line.trim()).join("\n").trim();
+}
+
 /**
- * The job's steps in order, each with the body of its `run:` block. A step
+ * The job's steps in order, each with the value of its `run:` key. A step
  * that only uses an action keeps its `uses:` as its name, so a check step the
  * job gains is visible wherever it sits, including before the image build.
+ *
+ * Every line of the job falls in exactly one class: a job key, the `steps:`
+ * key, a step's list item, a step key, or a value line under a key. Indentation
+ * decides, not a fixed column, so a step whose list item is a lone `-` with
+ * its keys at any deeper indent reads as the same step. A line that fits no
+ * class fails here with its line number, instead of reading as a boundary the
+ * test does not compare (#881).
  */
-function ciSteps(job: string): CiStep[] {
-  return job
-    .split(/^ {6}- /m)
-    .slice(1)
-    .map((chunk) => {
-      const [first, ...rest] = chunk.split("\n");
-      const name = /^name: (.*)$/.exec(first) ?? /^uses: (.*)$/.exec(first);
-      assert.ok(name, `a step line is neither "name:" nor "uses:": ${first}`);
-      for (const line of rest) {
-        if (!/^ {8}[^ #]/.test(line)) continue;
-        const key = /^ {8}([A-Za-z0-9_-]+) *:/.exec(line);
-        assert.ok(
-          key !== null && STEP_KEYS.has(key[1]),
-          `a step line is not a key this parser models: ${line.trim()}`,
-        );
+function ciSteps(job: Line[]): CiStep[] {
+  const fail = (line: Line, why: string): never =>
+    assert.fail(`ci.yml:${line.no}: ${why}: ${line.text}`);
+
+  const steps: CiStep[] = [];
+  let i = 0;
+  // The job's own name at 2 spaces and its settings at 4, `steps:` among them.
+  for (; i < job.length && job[i].indent < 6; i += 1) {
+    const line = job[i];
+    if ((line.indent !== 2 && line.indent !== 4) || !/^[A-Za-z0-9_-]+ *:/.test(line.text)) {
+      fail(line, "a job line is not a job key");
+    }
+  }
+
+  while (i < job.length) {
+    const start = job[i];
+    if (!(start.text === "-" || start.text.startsWith("- "))) {
+      fail(start, "a line at the step indent is not a list item");
+    }
+    const inline = start.text === "-" ? "" : start.text.slice(2);
+    // The step runs to the next list item at the same indent; a deeper list
+    // item is a value of a key (`with:` can hold a list).
+    let j = i + 1;
+    while (j < job.length && !(job[j].indent === start.indent && /^-($| )/.test(job[j].text))) j += 1;
+    const content = job.slice(i + 1, j);
+    // The keys of a step sit at one indent: the item's own indent plus two
+    // when the first key is on the item line, and the shallowest content
+    // indent when it is not.
+    const keyIndent = inline !== "" ? start.indent + 2 : Math.min(...content.map((line) => line.indent));
+    assert.ok(Number.isFinite(keyIndent), `ci.yml:${start.no}: the step has no keys`);
+
+    const keys: StepKey[] = [];
+    const keyLines: Line[] = inline === "" ? content : [{ ...start, indent: keyIndent, text: inline }, ...content];
+    for (const line of keyLines) {
+      if (line.indent > keyIndent) {
+        assert.ok(keys.length > 0, `ci.yml:${line.no}: a value line has no key above it`);
+        keys[keys.length - 1].below.push(line.text);
+        continue;
       }
-      // Every form of `run:` counts as running something: an inline value, a
-      // block scalar (`run: |`), and a value on the line below the key. The
-      // whole value is kept, whatever its form, and the step's script is
-      // found inside it. A step before the image build is only a step that
-      // runs nothing when it has no `run:` key at all (#881).
-      const runAt = rest.findIndex((line) => /^ {8}run *:/.test(line));
-      if (runAt === -1) return { name: name[1].trim(), run: undefined };
-      const body: string[] = [];
-      for (const line of rest.slice(runAt + 1)) {
-        // The value sits below its key at 10 spaces or deeper. The first line
-        // that is not ends the step, so the prose comments above the next step
-        // never join the script.
-        if (line.trim() !== "" && !/^ {10,}/.test(line)) break;
-        body.push(line.trim());
-      }
-      const value = [rest[runAt].replace(/^ {8}run *:/, "").trim(), ...body].join("\n").trim();
-      return { name: name[1].trim(), run: value === "" ? undefined : value };
-    });
+      if (line.indent !== keyIndent) fail(line, `a step line is indented less than the step's keys`);
+      const key = /^([A-Za-z0-9_-]+) *:(.*)$/.exec(line.text);
+      if (key === null || !STEP_KEYS.has(key[1])) fail(line, "a step line is not a key this parser models");
+      keys.push({ name: key[1], inline: key[2].trim(), below: [] });
+    }
+
+    const name = keys.find((key) => key.name === "name") ?? keys.find((key) => key.name === "uses");
+    assert.ok(name, `ci.yml:${start.no}: a step has neither a name nor a uses key`);
+    const run = keys.find((key) => key.name === "run");
+    // A step with no `run` key runs nothing. Every form of the key counts,
+    // and `containerRun` finds the script inside it (#881).
+    const runText = run === undefined ? "" : keyValue(run);
+    steps.push({ name: keyValue(name), run: runText === "" ? undefined : runText });
+    i = j;
+  }
+  return steps;
 }
 
 /**
