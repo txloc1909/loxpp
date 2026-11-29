@@ -73,6 +73,10 @@ V2H = "# loxpp-gc-trace v2\nstart t=0\n"
 # (name, file text, a text that the error message must contain)
 BAD = [
     ("unknown record", V3H + "frob t=1\n", "unknown record 'frob'"),
+    # Each field of this line is good if the later value of a key wins.
+    ("two records joined in one line",
+     V3H + "step cycle=1 kind=mark t0=100 t1=2" + STEP,
+     "'cycle' occurs two times"),
     ("step without units", V3H + "step cycle=1 kind=mark t0=1 t1=2\n", "no units"),
     ("step ends before it starts", V3H + "step cycle=1 kind=mark t0=5 t1=2 units=1\n",
      "ends before it starts"),

@@ -40,7 +40,17 @@ case "$1" in
     exit 0 ;;
   run)
     printf '%s\\n' "$flat" >> "$FAKE_LOG"
-    printf '%s\\n' "$FAKE_PID" > "$FAKE_PIDFILE"
+    # The shell's own pid, and not an environment value: node passes an
+    # environment value through untouched, so a box that set the two dollar
+    # signs in its environment would give this shell those two characters
+    # instead of its pid, and the tests that watch the client end would then
+    # wait on a value that is not a pid.
+    #
+    # The rename is what makes the file's existence mean that the pid has
+    # landed: a case waits for this file to appear and then reads it, so a file
+    # that existed while it was still empty would fail that read at random.
+    printf '%s\\n' "$$" > "$FAKE_PIDFILE.new"
+    mv "$FAKE_PIDFILE.new" "$FAKE_PIDFILE"
     : > "$FAKE_MARKER"
     printf '%s\\n' "\${FAKE_OUT:-gate output}"
     [ -n "\${FAKE_IGNORE_TERM:-}" ] && trap '' TERM
@@ -100,7 +110,6 @@ async function box(extra: Record<string, string> = {}): Promise<Box> {
       FAKE_MARKER: marker,
       FAKE_PIDFILE: pidfile,
       FAKE_RMCOUNT: rmcount,
-      FAKE_PID: "$$",
       ...extra,
     },
   };
@@ -231,14 +240,51 @@ const calls = async (b: Box): Promise<string[]> => (await readOr(b.log)).trim().
 
 function wrapper(b: Box, parentPid: number): ChildProcess {
   // The two arguments production passes: the pid, and its start time, which
-  // makes a pid the kernel handed to another process read as a dead parent.
-  const proc = spawn("/bin/sh", ["-c", b.script, "loxpp-gate", String(parentPid), startTimeOf(parentPid)], {
+  // makes a pid the kernel handed to another process read as a dead parent. A
+  // `ps` that gives no answer would leave the wrapper comparing two empty
+  // tokens, which is the check turned off, so that failure is named here.
+  const start = startTimeOf(parentPid, TIMEOUT_MS);
+  assert.notEqual(start, "", `ps gave no answer for the start time of pid ${parentPid}`);
+  const proc = spawn("/bin/sh", ["-c", b.script, "loxpp-gate", String(parentPid), start], {
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
     env: b.env,
   });
   b.procs.push(proc);
   return proc;
+}
+
+/**
+ * A `ps` on the wrapper's `PATH` that answers the parent pid's start time with
+ * another process's, and the real `ps` for every other question the watch asks.
+ * A pid that the kernel handed to a stranger looks like this to the watch: it
+ * answers `kill -0`, and its state is a live process's state, so only the
+ * start-time comparison can read the parent as gone.
+ *
+ * The stranger's answer waits for the gate's container. The watch polls as soon
+ * as it starts, so an answer that the first poll takes ends the run before the
+ * client has logged its start, and the caller's log assertions then fail at
+ * random under load. With the marker, the client is up before the watch can
+ * read the parent as gone.
+ */
+async function otherStartPs(b: Box, parentPid: number): Promise<void> {
+  const other = "Mon Jan  1 00:00:00 2001";
+  const bin = path.join(b.dir, "psbin");
+  await fs.promises.mkdir(bin);
+  await fs.promises.writeFile(
+    path.join(bin, "ps"),
+    [
+      "#!/bin/sh",
+      'case "$*" in',
+      `  *"-o lstart= -p ${parentPid}"*)`,
+      `    if command [ -e ${shellQuote(b.marker)} ]; then command printf '%s\\n' ${shellQuote(other)}; exit 0; fi ;;`,
+      "esac",
+      'exec /bin/ps "$@"',
+      "",
+    ].join("\n"),
+    { mode: 0o700 },
+  );
+  b.env = { ...b.env, PATH: `${bin}:${b.env.PATH}` };
 }
 
 async function finish(proc: ChildProcess): Promise<{ code: number | null; stdout: string; stderr: string }> {
@@ -262,7 +308,15 @@ async function killParent(parent: ChildProcess): Promise<void> {
   await exited;
 }
 
-const clientPidOf = async (b: Box): Promise<number> => Number.parseInt((await readOr(path.join(b.dir, "client.pid"))).trim(), 10);
+const clientPidOf = async (b: Box): Promise<number> => {
+  // A file that does not hold a pid fails here and names itself. A wait on a
+  // value that is not a pid passes at its first check, so a box whose fake
+  // wrote something else would silently check nothing.
+  const raw = (await readOr(path.join(b.dir, "client.pid"))).trim();
+  const pid = Number.parseInt(raw, 10);
+  assert.ok(Number.isInteger(pid) && pid > 1, `the client pid file must hold a pid, and got ${JSON.stringify(raw)}`);
+  return pid;
+};
 
 test("the gate argv names the container and the wrapper removes it", () => {
   const name = gateContainerName(4242, "c0ffee01");
@@ -324,8 +378,8 @@ test("the container ends when the parent dies", { timeout: 20000 }, async () => 
         `a removal of ${b.name} follows the gate, got: ${post.join(" | ")}`,
       );
     } finally {
-      proc.kill("SIGKILL");
       parent.kill("SIGKILL");
+      await endGroup(proc);
       await done;
     }
   });
@@ -343,8 +397,8 @@ test("a client that ignores SIGTERM still loses its container", { timeout: 20000
       await waitFor("the container to be removed", () => !fs.existsSync(b.marker));
       await waitFor("the client to end", () => !alive(clientPid));
     } finally {
-      proc.kill("SIGKILL");
       parent.kill("SIGKILL");
+      await endGroup(proc);
       await done;
     }
   });
@@ -364,7 +418,44 @@ test("an abort ends the run instead of waiting for it", { timeout: 20000 }, asyn
       assert.equal(fs.existsSync(b.marker), false, "the container is removed");
       assert.equal(alive(clientPid), false, "the client is gone");
     } finally {
-      proc.kill("SIGKILL");
+      await endGroup(proc);
+      await done;
+    }
+  });
+});
+
+test("a parent pid that another process holds does not keep the gate alive", { timeout: 20000 }, async () => {
+  await withBox({}, async (b) => {
+    const parent = standInParent(b);
+    await otherStartPs(b, parent.pid!);
+    const proc = wrapper(b, parent.pid!);
+    const done = finish(proc);
+    try {
+      // The stand-in parent answers `kill -0` and `ps -o stat=` for the whole
+      // test, so nothing but the start-time comparison can read it as a dead
+      // parent. A wrapper without that comparison polls for as long as it lives.
+      await waitFor("the wrapper to end", () => !alive(proc.pid!));
+      // The watch's `podman rm` is a child of the watcher, and the wrapper does
+      // not wait for it: when the wrapper ends, that removal can still be in
+      // flight. The fake writes its log line before it removes the marker, so a
+      // marker that is gone carries the removal in the log too.
+      await waitFor("the container to be removed", () => !fs.existsSync(b.marker));
+      // The gate could not read the parent as gone before the container
+      // existed, so a `run` line is what the client wrote while it was up, and
+      // it names the container this run removed.
+      const log = await calls(b);
+      const runAt = log.findIndex((line) => line.startsWith("run"));
+      assert.ok(runAt >= 0, `the gate started a container, got: ${log.join(" | ")}`);
+      const post = log.slice(runAt + 1);
+      assert.ok(
+        post.some((line) => line.startsWith(`rm -f --time 0 ${b.name}`)),
+        `a removal of ${b.name} follows the gate, got: ${post.join(" | ")}`,
+      );
+      assert.equal(fs.existsSync(b.marker), false, "the container is removed");
+      assert.equal(alive(parent.pid!), true, "the gate ended while the pid it watched still answered");
+    } finally {
+      parent.kill("SIGKILL");
+      await endGroup(proc);
       await done;
     }
   });
@@ -385,8 +476,8 @@ test("a container created after the first removal is still removed", { timeout: 
       await waitFor("the container to be removed", () => !fs.existsSync(b.marker));
       await waitFor("the client to end", () => !alive(clientPid));
     } finally {
-      proc.kill("SIGKILL");
       parent.kill("SIGKILL");
+      await endGroup(proc);
       await done;
     }
   });
@@ -407,7 +498,7 @@ test("an abort that lands before the container exists still ends it", { timeout:
       assert.equal(fs.existsSync(b.marker), false, "the container is removed");
       await waitFor("the client to end", () => !alive(clientPid));
     } finally {
-      proc.kill("SIGKILL");
+      await endGroup(proc);
       await done;
     }
   });
@@ -426,7 +517,7 @@ test("an abort still ends the run when the removal fails", { timeout: 20000 }, a
       assert.ok(Date.now() - started < 5000, "a failed removal does not hang the tool call");
       await waitFor("the client to end", () => !alive(clientPid));
     } finally {
-      proc.kill("SIGKILL");
+      await endGroup(proc);
       await done;
     }
   });

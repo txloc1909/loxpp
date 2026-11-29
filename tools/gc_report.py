@@ -11,8 +11,9 @@ Trace format, version 3
 -----------------------
 A text file, one record per line. Blank lines and lines that begin with '#'
 are ignored. Every other line is a record name followed by space-separated
-key=value fields. All t* values are CLOCK_MONOTONIC nanoseconds, so they are
-comparable inside one file and meaningless across files or hosts.
+key=value fields, each key one time. All t* values are CLOCK_MONOTONIC
+nanoseconds, so they are comparable inside one file and meaningless across
+files or hosts.
 
     # loxpp-gc-trace v3          header; the version bumps on any change
     start t=<ns>                 the MemoryManager was created
@@ -163,6 +164,10 @@ def parse_records(path):
                 if "=" not in x:
                     bad(n, f"field '{x}' is not key=value")
                 k, v = x.split("=", 1)
+                # Two records that a damaged file joins into one line repeat
+                # keys. The later value would hide the broken one.
+                if k in kv:
+                    bad(n, f"field '{k}' occurs two times")
                 kv[k] = v
             if name in V3_RECORDS and version < 3:
                 bad(n, f"{name} record in a version {version} trace")

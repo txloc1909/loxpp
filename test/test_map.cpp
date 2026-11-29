@@ -1,9 +1,12 @@
 // test_map.cpp — Tests for the Map type: literals, indexing, methods, GC.
 
 #include "container_objects.h"
+#include "core_hash_map.h"
 #include "memory_manager.h"
 #include "test_harness.h"
 #include <gtest/gtest.h>
+
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -707,7 +710,9 @@ TEST(MapPrint, AStrThatRemovesKeysOfThePrintedMapRendersEachKeyThatStays) {
 }
 
 // A key whose __str__ inserts keys until the Map grows. The walk must not
-// read the buckets that the growth freed (an ASan build reports it).
+// read the buckets that the growth freed (an ASan build reports it). The
+// growth can move K to a bucket after the walk position, so the walk can
+// meet K again; its second __str__ inserts no new key, so no third.
 TEST(MapPrint, AStrThatGrowsThePrintedMapReadsNoFreedBucket) {
     VMTestHarness h;
     ASSERT_EQ(h.run(R"(
@@ -732,5 +737,82 @@ TEST(MapPrint, AStrThatGrowsThePrintedMapReadsNoFreedBucket) {
     )"),
               InterpretResult::OK);
     EXPECT_EQ(h.getGlobalStr("n"), "3021");
-    EXPECT_EQ(countRendered(h.getGlobalStr("s"), "K"), 1);
+    const int rendered = countRendered(h.getGlobalStr("s"), "K");
+    EXPECT_GE(rendered, 1);
+    EXPECT_LE(rendered, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Bucket spread: a map takes the bucket from the low bits of the hash and
+// probes linearly, so a key set whose low hash bits do not vary costs O(n)
+// probes per insert (issue #1287). Each case counts the key comparisons of
+// the probes and requires a few per key.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr long kComparisonsPerKey = 8;
+
+// Inserts each key into a CoreHashMap with its hashValue() bucket hash, and
+// returns the key comparisons that the probes made.
+long probeComparisons(const std::vector<Value>& keys) {
+    CoreHashMap<MapEntry, MapPolicy, std::allocator<MapEntry>> map{
+        std::allocator<MapEntry>{}};
+    long comparisons = 0;
+    for (const Value& key : keys) {
+        map.set(MapEntry{key, Value{Nil{}}, hashValue(key), MapSlot::OCCUPIED},
+                [&](const MapEntry& slot) {
+                    ++comparisons;
+                    return slot.key == key;
+                });
+    }
+    EXPECT_EQ(map.count(), static_cast<int>(keys.size()));
+    return comparisons;
+}
+
+} // namespace
+
+// A whole-number double below 2^21 has a zero low word.
+TEST(MapBucketSpread, WholeNumberKeys) {
+    std::vector<Value> keys;
+    for (int i = 0; i < 65536; ++i) {
+        keys.emplace_back(static_cast<Number>(i));
+    }
+    EXPECT_LT(probeComparisons(keys),
+              kComparisonsPerKey * static_cast<long>(keys.size()));
+}
+
+// An Int at a stride of 2^21 has 21 zero low bits.
+TEST(MapBucketSpread, IntKeysAtAPowerOfTwoStride) {
+    std::vector<Value> keys;
+    for (Int i = 0; i < 4096; ++i) {
+        keys.push_back(inlineIntValue(i << 21));
+    }
+    EXPECT_LT(probeComparisons(keys),
+              kComparisonsPerKey * static_cast<long>(keys.size()));
+}
+
+// Runtime::hashMapKey folds a __hash__ result to the bucket hash. __eq__ runs
+// once for each occupied bucket that a probe visits, so it counts them.
+TEST(MapBucketSpread, HashMethodWholeNumberResults) {
+    VMTestHarness h;
+    ASSERT_EQ(h.run(R"(
+        var comparisons = 0;
+        class K {
+            init(n) { this.n = n; }
+            __hash__() { return this.n; }
+            __eq__(other) {
+                comparisons = comparisons + 1;
+                return this.n == other.n;
+            }
+        }
+        var m = {};
+        var i = 0;
+        while (i < 4096) { m[K(i)] = i; i = i + 1; }
+        var size = len(m);
+        var spread = comparisons < 8 * 4096;
+    )"),
+              InterpretResult::OK);
+    EXPECT_EQ(h.getGlobalStr("size"), "4096");
+    EXPECT_EQ(h.getGlobalStr("spread"), "true");
 }
