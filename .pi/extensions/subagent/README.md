@@ -167,18 +167,26 @@ name the process, though: the kernel hands a dead process's number to a new one,
 and the new owner's state would read as a live parent for as long as it lives.
 So the parent also passes its own start time, read while it is certainly alive,
 and the watcher treats a different start time as a dead parent. When the parent
-is gone, the watcher signals the child, waits, kills it, and closes the window.
-The close call names the socket, and the script learns its own window id from
-`KITTY_WINDOW_ID`.
+is gone, the watcher settles, signals the child, waits, kills it, and closes the
+window. The close call names the socket, and the script learns its own window id
+from `KITTY_WINDOW_ID`.
 
 kitty runs a window's command under `kitten run-shell`, so the script shares
 that shell's process group and does not lead it. The watcher therefore signals
 the child alone, and the close call ends the rest: kitty ends what lives in the
 window it closes, so the commands the child started go too. A held window closes
 as well, because the run has no parent to report to and a stray window is what
-this watch exists to remove. If that close call itself fails, the child is still
-gone, and the window stays open with the commands it started, for a person to
-close.
+this watch exists to remove — but only for a run the watch ended. A run's own
+end and pi's death can land in the same instant, and the watcher's last look at
+the child can be a whole poll old, so the watch gives the run two seconds after
+it sees pi gone and then looks at the child again. A run that ended inside those
+two seconds ended by itself, and its window stays: a held window is the
+person's to read, and no signal of this watch touched it. A run still alive
+after them is the stray this watch removes. It signals that run, whatever
+status the run's own signal handler gives, and closes the window. The two
+seconds only delay the end of a run that is truly orphaned. If that close call
+itself fails, the child is still gone, and the window stays open with the
+commands it started, for a person to close.
 
 The watcher kills only on evidence: when `ps` cannot answer for any pid, it
 cannot tell a live parent from a dead one, so it leaves the run alone. That is
@@ -200,11 +208,11 @@ assumes that pi and the run script see one PID namespace. A `ps` that cannot see
 pi reads pi as gone.
 
 The watcher stops at the end of a normal run, so it does not close a window that
-`hold` keeps open. One race remains: a run that ends by itself in the same
-instant that pi dies can still close a held window, because the script's `wait`
-returns and the watcher decides the parent is gone within about one
-process-state read of each other. Issue #1039 tracks whether that race must be
-removed.
+`hold` keeps open. A run that ends by itself at the same instant that pi dies
+keeps its window too: the watch settles before it signals, so a run whose own
+end lands in those two seconds is seen to have ended and is left alone. Only a
+run that is still alive after the settle is the stray the watch removes, held
+or not, and the settle is the width of the window that #1039 names.
 
 A shell function inherited from whatever started pi cannot change what the
 watch does. Every command it runs goes through `command`: a `tr` that prints
