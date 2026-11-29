@@ -37,6 +37,8 @@ Four parts:
      limit of the start pause); LOXPP_CHECK_UNITS_PER_TASK is for the test of
      this check only.
 
+Each run with a GC trace must end with exit 0 and write a whole trace.
+
 Exit status: 0 pass, 1 fail, 2 usage error or a binary that cannot run.
 """
 
@@ -91,6 +93,41 @@ def run(binary, prog, env_extra, cwd, timeout=TIMEOUT_S):
         refuse_unrunnable(binary, exc)
 
 
+def require_whole_trace(path):
+    """Fails if there is no trace at path, or if it stops in a line.
+
+    The VM ignores the result of a write of the trace, so it can exit 0 when
+    the disk or the quota is full. Each record ends with a newline, so a trace
+    that ends in a different way is cut.
+    """
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(size - 1, 0))
+            last = f.read(1)
+    except FileNotFoundError:
+        fail(f"no trace file {path}")
+    if last != b"\n":
+        fail(f"the trace {path} is cut: it stops at {size} bytes, not at the "
+             "end of a line. A write of the trace failed. If the disk or the "
+             "user quota is full, set TMPDIR to a directory with more space")
+
+
+def traced_run(binary, prog, env_extra, trace, cwd):
+    """Runs prog with a GC trace at `trace`, and returns the result.
+
+    Fails if the run does not end with exit 0, or if the trace is not whole,
+    before the caller reads the trace.
+    """
+    r = run(binary, prog, {**env_extra, "LOXPP_GC_TRACE": trace}, cwd)
+    if r.returncode != 0:
+        fail(f"{os.path.basename(prog)} {env_extra} with a trace: exit "
+             f"{r.returncode}, stdout {r.stdout[:200]!r}, "
+             f"stderr {r.stderr[:300]!r}")
+    require_whole_trace(trace)
+    return r
+
+
 def globals_program():
     lines = ["class Node { init(i) { this.i = i; } }"]
     for i in range(GLOBALS):
@@ -141,9 +178,9 @@ def check_programs(binary, work):
         # The stress run must really mix the program and the collector: many
         # cycles, and each one has steps.
         trace = os.path.join(work, name + ".trace")
-        r = run(binary, prog, {"LOXPP_GC": "incremental", "LOXPP_STRESS_GC": "1",
-                               "LOXPP_GC_VERIFY": "1", "LOXPP_GC_TRACE": trace},
-                work)
+        env = {"LOXPP_GC": "incremental", "LOXPP_STRESS_GC": "1",
+               "LOXPP_GC_VERIFY": "1"}
+        traced_run(binary, prog, env, trace, work)
         t = gc_report.parse_records(trace)
         done = [c for c in t["cycles"] if c["cause"] == "stress"]
         if len(done) < 5:
@@ -173,10 +210,9 @@ def check_trace(binary, work):
     with open(prog, "w") as f:
         f.write(TRACE_PROGRAM)
     trace = os.path.join(work, "real.trace")
-    r = run(binary, prog, {"LOXPP_GC": "incremental", "LOXPP_GC_TRACE": trace},
-            work)
-    if r.returncode != 0 or r.stdout.strip() != "150000":
-        fail(f"the trace program gave exit {r.returncode}, stdout {r.stdout!r}, "
+    r = traced_run(binary, prog, {"LOXPP_GC": "incremental"}, trace, work)
+    if r.stdout.strip() != "150000":
+        fail(f"the trace program gave stdout {r.stdout!r}, "
              f"stderr {r.stderr[:200]!r}")
     t = gc_report.parse_records(trace)
     cycles, steps = t["cycles"], t["steps"]
@@ -306,10 +342,7 @@ def check_idle_latency(binary, work):
     worst = None
     for attempt in range(3):
         trace = os.path.join(work, f"idle_wait.{attempt}.trace")
-        r = run(binary, prog, {"LOXPP_GC": "incremental",
-                               "LOXPP_GC_TRACE": trace}, work)
-        if r.returncode != 0:
-            fail(f"idle_wait.lox: exit {r.returncode}, {r.stderr[:200]!r}")
+        traced_run(binary, prog, {"LOXPP_GC": "incremental"}, trace, work)
         mmu = gc_report.summarise(trace, [10])["mmu"]["10"]
         worst = mmu if worst is None else max(worst, mmu)
         if mmu >= MIN_MMU_10MS:
@@ -323,9 +356,7 @@ def check_idle_latency(binary, work):
 def check_peak(binary, work):
     prog = os.path.join(PROBES, "latency", "churn_peak.lox")
     ref = os.path.join(work, "churn_peak.stw.trace")
-    r = run(binary, prog, {"LOXPP_GC": "stw", "LOXPP_GC_TRACE": ref}, work)
-    if r.returncode != 0:
-        fail(f"churn_peak.lox with stw: exit {r.returncode}")
+    traced_run(binary, prog, {"LOXPP_GC": "stw"}, ref, work)
     live = max(int(g["bytes_after"]) for g in trace_fields(ref, "gc")
                if g["cause"] == "threshold")
     # The peak of a run depends on how the host schedules the collector, so a
@@ -339,11 +370,9 @@ def check_peak(binary, work):
     for attempt in range(PEAK_ATTEMPTS):
         limit = limits[min(attempt, len(limits) - 1)]
         trace = os.path.join(work, f"churn_peak.inc.{attempt}.trace")
-        r = run(binary, prog,
-                {"LOXPP_GC": "incremental", "LOXPP_GC_TRACE": trace}, work)
-        if r.returncode != 0:
-            fail(f"churn_peak.lox with incremental: exit {r.returncode}")
-        peak = max(int(c["bytes_peak"]) for c in trace_fields(trace, "cycle")
+        traced_run(binary, prog, {"LOXPP_GC": "incremental"}, trace, work)
+        peak = max(int(c["bytes_peak"])
+                   for c in trace_fields(trace, "cycle")
                    if c["cause"] != "exit")
         ratios.append(peak / live)
         if peak <= limit * live:
@@ -369,10 +398,7 @@ def check_foreign_set(binary, work):
     worst = None
     for attempt in range(FOREIGN_ATTEMPTS):
         trace = os.path.join(work, f"foreign_set.{attempt}.trace")
-        r = run(binary, prog, {"LOXPP_GC": "incremental",
-                               "LOXPP_GC_TRACE": trace}, work)
-        if r.returncode != 0:
-            fail(f"foreign_set.lox: exit {r.returncode}, {r.stderr[:200]!r}")
+        traced_run(binary, prog, {"LOXPP_GC": "incremental"}, trace, work)
         cycles = [c for c in trace_fields(trace, "cycle")
                   if c["cause"] != "exit"]
         if len(cycles) < 3:
@@ -416,10 +442,7 @@ MAX_START_US = 10000.0
 def check_many_tasks(binary, work):
     prog = os.path.join(PROBES, "latency", "many_tasks.lox")
     trace = os.path.join(work, "many_tasks.trace")
-    r = run(binary, prog, {"LOXPP_GC": "incremental",
-                           "LOXPP_GC_TRACE": trace}, work)
-    if r.returncode != 0:
-        fail(f"many_tasks.lox: exit {r.returncode}, {r.stderr[:200]!r}")
+    traced_run(binary, prog, {"LOXPP_GC": "incremental"}, trace, work)
     starts = [(int(s["units"]), (int(s["t1"]) - int(s["t0"])) / 1000.0)
               for s in trace_fields(trace, "step") if s["kind"] == "start"]
     if not starts:
@@ -457,14 +480,13 @@ def check_dead_heap(binary, work):
     worst = None
     for attempt in range(DEAD_HEAP_ATTEMPTS):
         trace = os.path.join(work, f"dead_heap.{attempt}.trace")
-        r = run(binary, prog, {"LOXPP_GC": "incremental",
-                               "LOXPP_GC_TRACE": trace}, work)
-        if r.returncode != 0 or r.stdout != ref.stdout:
-            fail(f"dead_heap.lox: exit {r.returncode}, stdout "
-                 f"{r.stdout[:200]!r} (reference {ref.stdout[:200]!r}), "
-                 f"stderr {r.stderr[:200]!r}")
+        r = traced_run(binary, prog, {"LOXPP_GC": "incremental"}, trace, work)
+        if r.stdout != ref.stdout:
+            fail(f"dead_heap.lox: stdout {r.stdout[:200]!r} (reference "
+                 f"{ref.stdout[:200]!r}), stderr {r.stderr[:200]!r}")
         if not os.path.exists(trace + ".w1"):
             fail("dead_heap.lox: the worker wrote no trace")
+        require_whole_trace(trace + ".w1")
         # The probe has a dead heap only when the worker ran its exit
         # collection.
         if not any(c["cause"] == "exit"
