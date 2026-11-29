@@ -217,9 +217,12 @@ void IncrementalCollector::traceChunk() {
         const auto& t = map->entries();
         const int cap = t.capacity();
         // A rehash moves entries, so the part that is traced is not the part
-        // that was: start again from the first bucket.
-        if (m_curCap != cap) {
-            m_curCap = cap;
+        // that was: start again from the first bucket. The rehash count, not
+        // the capacity: a compaction keeps the capacity, and a shrink and a
+        // growth can bring it back.
+        const std::int64_t layout = t.rehashes();
+        if (m_curLayout != layout) {
+            m_curLayout = layout;
             m_curPos = 0;
         }
         if (m_curPos == 0) {
@@ -245,21 +248,22 @@ void IncrementalCollector::traceChunk() {
         if (obj->type == ObjType::INSTANCE) {
             auto* inst = static_cast<ObjInstance*>(obj);
             t = &inst->fields();
-            if (m_curCap < 0) {
+            if (m_curLayout < 0) {
                 e.markObject(inst->klass);
             }
         } else {
             auto* klass = static_cast<ObjClass*>(obj);
             t = &klass->methods();
-            if (m_curCap < 0) {
+            if (m_curLayout < 0) {
                 e.markObject(klass->name);
                 e.markObject(klass->superclass());
             }
         }
         const int cap = t->capacity();
-        // The first call has m_curCap -1. A rehash starts again.
-        if (m_curCap != cap) {
-            m_curCap = cap;
+        // The first call has m_curLayout -1. A rehash starts again.
+        const std::int64_t layout = t->rehashes();
+        if (m_curLayout != layout) {
+            m_curLayout = layout;
             m_curPos = 0;
         }
         const int from = static_cast<int>(m_curPos);
@@ -278,8 +282,8 @@ void IncrementalCollector::traceChunk() {
     }
     case ObjType::COROUTINE: {
         auto* co = static_cast<ObjCoroutine*>(obj);
-        if (m_curCap < 0) {
-            m_curCap = 0;
+        if (m_curLayout < 0) {
+            m_curLayout = 0;
             e.markObject(co->klass);
             e.markValue(co->callee);
             for (const auto& frame : co->frames()) {
@@ -317,8 +321,8 @@ void IncrementalCollector::traceChunk() {
     }
     case ObjType::TASK: {
         auto* task = static_cast<ObjTask*>(obj);
-        if (m_curCap < 0) {
-            m_curCap = 0;
+        if (m_curLayout < 0) {
+            m_curLayout = 0;
             if (task->co() != nullptr) {
                 e.markObject(task->co());
             }
@@ -370,7 +374,7 @@ bool IncrementalCollector::traceUntil(std::size_t maxUnits,
             }
             m_cur = m_gray.pop();
             m_curPos = 0;
-            m_curCap = -1;
+            m_curLayout = -1;
             ++m_units;
         }
         traceChunk();

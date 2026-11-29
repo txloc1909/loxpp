@@ -1,11 +1,17 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "memory_manager.h"
 #include "object.h"
+#include "stw_collector.h"
 #include "table.h"
 #include "value.h"
 
@@ -482,4 +488,126 @@ TEST_F(StringInternTest, SingleCharStringsAllInternable) {
         ObjString* p = internString(std::string(1, c));
         EXPECT_EQ(p, ptrs[c - 'a']) << "Mismatch for '" << c << "'";
     }
+}
+
+// ============================================================
+// The capacity follows the keys that the table holds now
+// ============================================================
+
+// The live strings here have their real hash, so the table spreads them.
+static ObjString* rootedString(MemoryManager& mm, const std::string& s) {
+    ObjString* obj = mm.makeString(s);
+    mm.pushTempRoot(obj);
+    return obj;
+}
+
+// A window of 500 keys that moves: each new key removes the oldest one. The
+// live count stays at 500, so the table is never sparse. A rehash that takes
+// its capacity from the live count compacts the tombstones; a rehash that
+// doubles makes the capacity follow every key that was ever inserted.
+TEST(TableCapacityTest, AMovingWindowOfKeysKeepsTheCapacityBounded) {
+    MemoryManager mm;
+    Table t{VmAllocator<Entry>{&mm}};
+    std::deque<ObjString*> window;
+    int largest = 0;
+    for (int i = 0; i < 20000; ++i) {
+        ObjString* k = rootedString(mm, "w" + std::to_string(i));
+        t.set(k, Value{1.0});
+        window.push_back(k);
+        if (window.size() > 500) {
+            ASSERT_TRUE(t.del(window.front()));
+            window.pop_front();
+        }
+        largest = std::max(largest, t.capacity());
+    }
+    // 501 live keys at most, and 2048 buckets hold twice that count within
+    // the load limit.
+    EXPECT_LE(largest, 2048);
+    for (ObjString* k : window) {
+        Value out;
+        EXPECT_TRUE(t.get(k, out));
+    }
+}
+
+// Table::del never allocates (the collector removes from the intern table in
+// the sweep), so a table that removals left sparse shrinks at its next insert.
+TEST(TableCapacityTest, ATableThatRemovalsLeftSparseShrinksAtTheNextInsert) {
+    MemoryManager mm;
+    Table t{VmAllocator<Entry>{&mm}};
+    std::vector<ObjString*> keys;
+    for (int i = 0; i < 10000; ++i) {
+        keys.push_back(rootedString(mm, "k" + std::to_string(i)));
+        t.set(keys.back(), Value{1.0});
+    }
+    for (int i = 10; i < 10000; ++i) {
+        ASSERT_TRUE(t.del(keys[i]));
+    }
+    ASSERT_EQ(t.capacity(), 16384);
+    t.set(rootedString(mm, "one more"), Value{1.0});
+    EXPECT_LE(t.capacity(), 128);
+    for (int i = 0; i < 10; ++i) {
+        Value out;
+        EXPECT_TRUE(t.get(keys[i], out));
+    }
+}
+
+// 200000 Strings that die, and a collection that removes them from the
+// intern table. A collection inside the loop (LOXPP_STRESS_GC, or a
+// threshold) would keep the table small, so none runs there.
+static void makeDeadStrings(MemoryManager& mm) {
+    const bool stress = mm.pollState().stress;
+    mm.pollState().stress = false;
+    mm.pollState().pollAt = ~std::size_t{0};
+    for (int i = 0; i < 200000; ++i) {
+        mm.makeString("short" + std::to_string(i));
+    }
+    mm.collectGarbage();
+    mm.pollState().stress = stress;
+}
+
+// After the collection, a lookup that finds a String that stays shrinks the
+// intern table: a program that makes no new String must still get the
+// buckets of the dead ones back. Each overload of makeString that looks up.
+static void expectALookupShrinks(
+    const std::function<ObjString*(MemoryManager&)>& lookUpKeep) {
+    MemoryManager mm;
+    ObjString* keep = rootedString(mm, "keep");
+    mm.collectGarbage();
+    const std::size_t base = mm.bytesAllocated;
+    makeDeadStrings(mm);
+    ASSERT_GT(mm.bytesAllocated, base + 64 * 1024) << "the table is small";
+    EXPECT_EQ(lookUpKeep(mm), keep);
+    EXPECT_LT(mm.bytesAllocated, base + 64 * 1024);
+}
+
+TEST(TableCapacityTest, ALookupByAStringViewShrinksTheInternTable) {
+    expectALookupShrinks([](MemoryManager& mm) {
+        return mm.makeString(std::string_view{"keep"});
+    });
+}
+
+TEST(TableCapacityTest, ALookupByALoxStringShrinksTheInternTable) {
+    expectALookupShrinks([](MemoryManager& mm) {
+        return mm.makeString(LoxString{"keep", VmAllocator<char>{&mm}});
+    });
+}
+
+// The shrink allocates, but a lookup that finds its String has never
+// collected: a caller may hold an object that is not rooted across it. With
+// a collection at each allocation, the lookup must still not collect.
+TEST(TableCapacityTest, TheShrinkOnALookupDoesNotCollect) {
+    MemoryManager mm;
+    std::unique_ptr<Collector> old =
+        mm.swapCollector(std::make_unique<StwCollector>(mm, mm.pollState(), 0));
+    const bool stress = mm.pollState().stress;
+    ObjString* keep = rootedString(mm, "keep");
+    makeDeadStrings(mm);
+    const std::size_t big = mm.bytesAllocated;
+    mm.pollState().stress = true;
+    const std::size_t collections = mm.collectionCount();
+    EXPECT_EQ(mm.makeString("keep"), keep);
+    EXPECT_EQ(mm.collectionCount(), collections);
+    EXPECT_LT(mm.bytesAllocated, big) << "no shrink";
+    mm.pollState().stress = stress;
+    mm.swapCollector(std::move(old));
 }

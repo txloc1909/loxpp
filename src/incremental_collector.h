@@ -168,7 +168,10 @@ class IncrementalCollector final : public Collector {
     // The object that the tracer is inside, and where.
     Obj* m_cur{nullptr};
     std::size_t m_curPos{0};
-    int m_curCap{-1};
+    // -1 before the first part of m_cur. A Map or a Table keeps here its
+    // rehash count at the part that began at bucket 0; the other objects
+    // that are cut keep 0.
+    std::int64_t m_curLayout{-1};
     // A second position of the object in m_cur (a Task: its popped count).
     std::uint64_t m_curAux{0};
     // Units of work done by the tracer and the roots, read as differences.

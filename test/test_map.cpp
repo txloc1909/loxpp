@@ -2,6 +2,7 @@
 
 #include "container_objects.h"
 #include "core_hash_map.h"
+#include "memory_manager.h"
 #include "test_harness.h"
 #include <gtest/gtest.h>
 
@@ -555,6 +556,190 @@ TEST(Map, BoundNativeMethodArgumentPassing) {
     )"),
               InterpretResult::OK);
     EXPECT_EQ(h.getGlobalStr("r"), "[y]");
+}
+
+// ---------------------------------------------------------------------------
+// Capacity: the buckets follow the keys that the Map holds now
+// ---------------------------------------------------------------------------
+
+static int globalMapCapacity(const VMTestHarness& h, const std::string& name) {
+    std::optional<Value> v = h.getGlobal(name);
+    if (!v || !isMap(*v)) {
+        return -1;
+    }
+    return asObjMap(as<Obj*>(*v))->entries().capacity();
+}
+
+// 10000 keys need 16384 buckets. The del of the VM (mapDelHashed) shrinks the
+// Map when most keys go, also when no insert follows.
+TEST(MapCapacity, ADelOfTheVmShrinksAMapWhenMostKeysGo) {
+    VMTestHarness h;
+    ASSERT_EQ(h.run(R"(
+        var m = {};
+        var i = 0;
+        while (i < 10000) { m[i] = i; i = i + 1; }
+        i = 10;
+        while (i < 10000) { m.del(i); i = i + 1; }
+        var n = len(m);
+        var sum = 0;
+        i = 0;
+        while (i < 10) { sum = sum + m[i]; i = i + 1; }
+    )"),
+              InterpretResult::OK);
+    EXPECT_EQ(h.getGlobalStr("n"), "10");
+    EXPECT_EQ(h.getGlobalStr("sum"), "45");
+    EXPECT_LE(globalMapCapacity(h, "m"), 128);
+}
+
+// Rounds of new keys that all go again, as a server that sees a new set of
+// channels each round. The capacity follows one round, not all of them.
+TEST(MapCapacity, RoundsOfNewKeysKeepTheCapacityOfOneRound) {
+    VMTestHarness h;
+    ASSERT_EQ(h.run(R"(
+        var m = {};
+        var next = 0;
+        var round = 0;
+        while (round < 10) {
+            var i = 0;
+            while (i < 1000) { m["k" + str(next + i)] = true; i = i + 1; }
+            if (round < 9) {
+                i = 0;
+                while (i < 1000) { m.del("k" + str(next + i)); i = i + 1; }
+            }
+            next = next + 1000;
+            round = round + 1;
+        }
+        var n = len(m);
+    )"),
+              InterpretResult::OK);
+    EXPECT_EQ(h.getGlobalStr("n"), "1000");
+    EXPECT_LE(globalMapCapacity(h, "m"), 2048);
+}
+
+// The scalar path (mapDel), which the natives use, shrinks the Map too.
+TEST(MapCapacity, MapDelShrinksAMapWhenMostKeysGo) {
+    MemoryManager mm;
+    auto* map = mm.create<ObjMap>(nullptr, VmAllocator<MapEntry>{&mm});
+    mm.pushTempRoot(map);
+    for (int i = 0; i < 10000; ++i) {
+        map->mapSet(Value{static_cast<double>(i)}, Value{1.0});
+    }
+    ASSERT_EQ(map->entries().capacity(), 16384);
+    for (int i = 10; i < 10000; ++i) {
+        ASSERT_TRUE(map->mapDel(Value{static_cast<double>(i)}));
+    }
+    EXPECT_EQ(map->entries().count(), 10);
+    EXPECT_LE(map->entries().capacity(), 128);
+    for (int i = 0; i < 10; ++i) {
+        Value out;
+        EXPECT_TRUE(map->mapGet(Value{static_cast<double>(i)}, out));
+    }
+    mm.popTempRoot();
+}
+
+// ---------------------------------------------------------------------------
+// A print of a Map whose key's __str__ changes that Map
+// ---------------------------------------------------------------------------
+
+// The keys that the print renders. A String key renders as its text, so each
+// name is followed by ":" in the output.
+static int countRendered(const std::string& out, const std::string& name) {
+    int n = 0;
+    const std::string needle = name + ":";
+    for (std::size_t at = out.find(needle); at != std::string::npos;
+         at = out.find(needle, at + 1)) {
+        if (at == 0 || out[at - 1] == ' ' || out[at - 1] == '{') {
+            ++n;
+        }
+    }
+    return n;
+}
+
+// A key whose __str__ removes 1000 keys of the Map that is printed, and in
+// the second set of Maps then inserts one key. Each key that stays must
+// render once. A shrink during the walk, at the removal or at the insert
+// that follows it, would move the keys that the walk had not reached, and
+// they would not render (or render twice). Whether a shrink loses a key
+// depends on the bucket of K, so each set has eight Maps that put K at other
+// buckets.
+TEST(MapPrint, AStrThatRemovesKeysOfThePrintedMapRendersEachKeyThatStays) {
+    const long long hashes[] = {7, 1234567, -99, 42, 100003, 31337, 5, 271828};
+    std::string prints;
+    std::vector<std::string> names;
+    for (const char* add : {"false", "true"}) {
+        for (long long hk : hashes) {
+            names.push_back("s" + std::to_string(names.size()));
+            prints += "var " + names.back() + " = str(build(" +
+                      std::to_string(hk) + ", " + add + "));\n";
+        }
+    }
+    VMTestHarness h;
+    ASSERT_EQ(h.run(std::string(R"(
+        class K {
+            init(h, add) { this.h = h; this.add = add; this.m = nil; }
+            __hash__() { return this.h; }
+            __eq__(other) { return false; }
+            __str__() {
+                var i = 0;
+                while (i < 1000) { this.m.del("gone" + str(i)); i = i + 1; }
+                if (this.add) { this.m["added"] = 1; }
+                return "K";
+            }
+        }
+        fun build(h, add) {
+            var m = {};
+            var k = K(h, add);
+            k.m = m;
+            var i = 0;
+            while (i < 1000) { m["gone" + str(i)] = i; i = i + 1; }
+            i = 0;
+            while (i < 50) { m["keep" + str(i)] = i; i = i + 1; }
+            m[k] = "v";
+            return m;
+        }
+    )") + prints),
+              InterpretResult::OK);
+    for (const std::string& name : names) {
+        const std::string out = h.getGlobalStr(name);
+        EXPECT_EQ(countRendered(out, "K"), 1) << name;
+        for (int i = 0; i < 50; ++i) {
+            EXPECT_EQ(countRendered(out, "keep" + std::to_string(i)), 1)
+                << name << " keep" << i;
+        }
+    }
+}
+
+// A key whose __str__ inserts keys until the Map grows. The walk must not
+// read the buckets that the growth freed (an ASan build reports it). The
+// growth can move K to a bucket after the walk position, so the walk can
+// meet K again; its second __str__ inserts no new key, so no third.
+TEST(MapPrint, AStrThatGrowsThePrintedMapReadsNoFreedBucket) {
+    VMTestHarness h;
+    ASSERT_EQ(h.run(R"(
+        class K {
+            init() { this.m = nil; }
+            __hash__() { return 3; }
+            __eq__(other) { return false; }
+            __str__() {
+                var i = 0;
+                while (i < 3000) { this.m["new" + str(i)] = i; i = i + 1; }
+                return "K";
+            }
+        }
+        var m = {};
+        var k = K();
+        k.m = m;
+        var i = 0;
+        while (i < 20) { m["old" + str(i)] = i; i = i + 1; }
+        m[k] = "v";
+        var s = str(m);
+        var n = len(m);
+    )"),
+              InterpretResult::OK);
+    EXPECT_EQ(h.getGlobalStr("n"), "3021");
+    const int rendered = countRendered(h.getGlobalStr("s"), "K");
+    EXPECT_GE(rendered, 1);
+    EXPECT_LE(rendered, 2);
 }
 
 // ---------------------------------------------------------------------------

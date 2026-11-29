@@ -307,8 +307,8 @@ struct MapEntry {
     Value key{Nil{}};
     Value value{Nil{}};
     // The key's hash, computed once when the entry is inserted. CoreHashMap's
-    // grow() rehashes every live entry from this field, so it must never call
-    // back into the VM (a user __hash__ needs a running interpreter).
+    // rehash() rehashes every live entry from this field, so it must never
+    // call back into the VM (a user __hash__ needs a running interpreter).
     uint32_t hash{0};
     MapSlot state{MapSlot::EMPTY};
 };
@@ -325,7 +325,7 @@ struct MapPolicy {
     }
     static uint32_t
     hashOf(const MapEntry& e); // defined in container_objects.cpp
-    // Identity match, used by grow() and the scalar/string-only insert path.
+    // Identity match, used by rehash() and the scalar/string-only insert path.
     // The VM path passes its own equality callback to CoreHashMap instead.
     static bool keyMatch(const MapEntry& slot, const MapEntry& needle) {
         return slot.key == needle.key;
@@ -366,20 +366,26 @@ struct ObjMap : public Obj {
     // Returns true if key was newly inserted (false = update).
     bool mapSet(const Value& key, const Value& value);
     bool mapGet(const Value& key, Value& out) const;
-    // Returns true if key was found and removed.
+    // Returns true if key was found and removed. A removal can shrink the
+    // buckets, and the shrink can collect (VmAllocator), so the caller roots
+    // this ObjMap, as for mapSet.
     bool mapDel(const Value& key);
 
     // VM path: the caller supplies the precomputed hash and the equality
     // callback, so an Instance key can dispatch __hash__/__eq__. `eqFailed` is
     // set true by the callback when a user __eq__ produced an error; a set or
     // del then leaves the map unchanged, so a failed key comparison cannot
-    // mutate the map.
+    // mutate the map. A set and a del can both collect, so the caller roots
+    // the map and the key. With `mayShrink` false (a print is in progress, and
+    // it walks the buckets of the Map that it renders) a set or a del changes
+    // the layout only when the table is full; the Map shrinks at a later set
+    // or del.
     bool mapSetHashed(const Value& key, const Value& value, uint32_t hash,
-                      const KeyEq& eq, bool& eqFailed);
+                      const KeyEq& eq, bool& eqFailed, bool mayShrink);
     bool mapGetHashed(const Value& key, uint32_t hash, const KeyEq& eq,
                       Value& out) const;
     bool mapDelHashed(const Value& key, uint32_t hash, const KeyEq& eq,
-                      bool& eqFailed);
+                      bool& eqFailed, bool mayShrink);
 
   private:
     [[nodiscard]] Collector* collector() const {

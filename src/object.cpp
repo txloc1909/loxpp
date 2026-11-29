@@ -5,6 +5,7 @@
 #include "runtime.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 
 std::string stringifyObj(Obj* obj) {
@@ -101,18 +102,32 @@ std::string stringifyObj(Obj* obj) {
         return result;
     }
     case ObjType::MAP: {
-        auto* map = static_cast<ObjMap*>(obj);
+        // The __str__ of a key or of a value can change this Map, and an
+        // insert can rehash it into a new buffer. So the walk holds no
+        // reference into the buckets across a stringify: it reads bucket i
+        // again for each step, and after a key is rendered it finds the
+        // entry again by the bits of the key, which reads no object.
+        const ObjMap::Entries& t = static_cast<ObjMap*>(obj)->entries();
         std::string result = "{";
         bool first = true;
-        map->entries().forEach([&](const MapEntry& e) {
+        for (int i = 0; i < t.capacity(); ++i) {
+            const MapEntry* e = t.entryAt(i);
+            if (e->state != MapSlot::OCCUPIED) {
+                continue;
+            }
+            const Value key = e->key;
+            const std::uint32_t hash = e->hash;
             if (!first) {
                 result += ", ";
             }
             first = false;
-            result += stringify(e.key);
+            result += stringify(key);
             result += ": ";
-            result += stringify(e.value);
-        });
+            const MapEntry* now = t.find(hash, [&key](const MapEntry& s) {
+                return s.key.bits == key.bits;
+            });
+            result += stringify(now != nullptr ? now->value : Value{Nil{}});
+        }
         result += "}";
         return result;
     }

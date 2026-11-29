@@ -3446,7 +3446,8 @@ Runtime::OpResult Runtime::mapSetKey(ObjMap* map, const Value& key,
             }
             return r;
         };
-        map->mapSetHashed(key, value, *hash, eq, eqFailed);
+        map->mapSetHashed(key, value, *hash, eq, eqFailed,
+                          !canonicalStringifyActive());
         result = m_mapKeyStatus;
     }
     if (is<Obj*>(value)) {
@@ -3490,7 +3491,11 @@ Runtime::OpResult Runtime::mapDelKey(ObjMap* map, const Value& key,
             }
             return r;
         };
-        map->mapDelHashed(key, *hash, eq, eqFailed);
+        // A print walks the buckets of the Map that it renders, and a __str__
+        // can change that Map. A shrink there would move the entries that the
+        // walk has not reached (mapSetKey passes the same flag).
+        map->mapDelHashed(key, *hash, eq, eqFailed,
+                          !canonicalStringifyActive());
         result = m_mapKeyStatus;
     }
     if (is<Obj*>(key)) {

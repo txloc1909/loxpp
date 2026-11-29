@@ -469,6 +469,81 @@ TEST_F(IncrementalTest, AMapThatRehashesWhileItIsTracedStartsAgain) {
     EXPECT_EQ(whiteAfterTheMark(), 0u);
 }
 
+// Strings that start at bucket `bucket` of a table of 512 buckets, and that
+// none of collidingKeys() repeats.
+std::vector<std::string> keysAtBucket(std::size_t count, uint32_t bucket) {
+    std::vector<std::string> keys;
+    for (std::size_t i = 0; keys.size() < count; ++i) {
+        std::string s = "at" + std::to_string(i);
+        if ((hashString(s) & 511) == bucket) {
+            keys.push_back(s);
+        }
+    }
+    return keys;
+}
+
+// The tracer has done buckets [0, 128) of a table of 512. The first 200 keys
+// of the cluster go (their barrier keeps their values), so the 100 that stay
+// sit at buckets 200 to 299. New keys at bucket 400 fill the table to its
+// load limit with tombstones, and the next one compacts it at the same
+// capacity: the 100 keys move to buckets 0 to 99, which the tracer has done.
+TEST_F(IncrementalTest,
+       AMapThatCompactsAtTheSameCapacityWhileItIsTracedStartsAgain) {
+    const std::vector<std::string> names = collidingKeys(300);
+    const std::vector<std::string> more = keysAtBucket(85, 400);
+    ObjMap* map = newMap();
+    for (const std::string& n : names) {
+        map->mapSet(ref(mm.makeString(n)), ref(newList()));
+    }
+    ASSERT_EQ(map->entries().capacity(), 512);
+    mm.pushTempRoot(map);
+    ic->startCycle("test");
+    ic->markStep(1);
+    ic->markStep(1);
+    for (std::size_t i = 0; i < 200; ++i) {
+        ASSERT_TRUE(map->mapDel(ref(mm.makeString(names[i]))));
+    }
+    const std::uint32_t before = map->entries().rehashes();
+    for (const std::string& n : more) {
+        ObjString* k = mm.makeString(n);
+        mm.pushTempRoot(k);
+        map->mapSet(ref(k), ref(newList()));
+        mm.popTempRoot();
+    }
+    ASSERT_EQ(map->entries().capacity(), 512);
+    ASSERT_EQ(map->entries().rehashes(), before + 1) << "no compaction";
+    EXPECT_EQ(whiteAfterTheMark(), 0u);
+}
+
+// The same cut, then most keys go and the Map shrinks to 128 buckets, and new
+// keys grow it back to 512 before the next part. The capacity is the one
+// that the tracer saw, but the 47 keys that stay now sit at buckets 0 to 46.
+TEST_F(IncrementalTest, AMapThatShrinksAndGrowsBackWhileItIsTracedStartsAgain) {
+    const std::vector<std::string> names = collidingKeys(300);
+    const std::vector<std::string> more = keysAtBucket(146, 400);
+    ObjMap* map = newMap();
+    for (const std::string& n : names) {
+        map->mapSet(ref(mm.makeString(n)), ref(newList()));
+    }
+    ASSERT_EQ(map->entries().capacity(), 512);
+    mm.pushTempRoot(map);
+    ic->startCycle("test");
+    ic->markStep(1);
+    ic->markStep(1);
+    for (std::size_t i = 0; i < 253; ++i) {
+        ASSERT_TRUE(map->mapDel(ref(mm.makeString(names[i]))));
+    }
+    ASSERT_EQ(map->entries().capacity(), 128) << "no shrink";
+    for (const std::string& n : more) {
+        ObjString* k = mm.makeString(n);
+        mm.pushTempRoot(k);
+        map->mapSet(ref(k), ref(newList()));
+        mm.popTempRoot();
+    }
+    ASSERT_EQ(map->entries().capacity(), 512);
+    EXPECT_EQ(whiteAfterTheMark(), 0u);
+}
+
 // --- Colors of new objects ------------------------------------------------
 
 TEST_F(IncrementalTest, AnObjectMadeDuringTheMarkIsBlack) {

@@ -229,7 +229,8 @@
   "new": "        m.del(conn.id);",
   "cases": [
    "local: PS8 the channels that no client has are dropped",
-   "local: PS9 the channels that no client has leave no live objects"
+   "local: PS9 the channels that no client has leave no live objects",
+   "local: PS9 the tables of the channels that no client has give back their bytes"
   ]
  },
  {

@@ -7,6 +7,9 @@
 Table::Table(VmAllocator<Entry> alloc) : m_map(alloc) {}
 
 bool Table::set(ObjString* key, Value value) {
+    // A table that Table::del left sparse shrinks here (the intern table loses
+    // Strings in the sweep, which must not allocate).
+    m_map.ensureRoom();
     return m_map.set(Entry{key, value});
 }
 
@@ -35,7 +38,8 @@ ObjString* Table::findString(const char* chars, int length,
         return nullptr;
     }
     int cap = m_map.capacity();
-    // cap is a power of two (see CoreHashMap::grow): modulo reduces to a mask.
+    // cap is a power of two (see CoreHashMap::capacityFor): modulo reduces to
+    // a mask.
     uint32_t index = hash & (static_cast<uint32_t>(cap) - 1);
     for (;;) {
         const Entry* entry = m_map.entryAt(index);
