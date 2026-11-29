@@ -631,10 +631,12 @@ public final class LoxOps {
     }
 
     /**
-     * The Map bucket index for a key, matching a valid map key. A scalar or
-     * String key uses its own hash; an Instance key calls __hash__ and folds
-     * the Number the same way the native runtime folds hashValue()'s Number.
-     * A non-Number or NaN __hash__ result raises the catchable error.
+     * The Map bucket key for a valid map key. Equal keys give equal values.
+     * LoxMap's LinkedHashMap spreads these values over its own buckets, so
+     * they need not match the native bucket hash; the spec does not bind
+     * either one. A scalar or String key uses its own hash; an Instance key
+     * calls __hash__ and folds the Number result as a Number key. A
+     * non-Number or NaN __hash__ result raises the catchable error.
      */
     static int hashKey(Object key) {
         if (key == null) {
@@ -643,8 +645,8 @@ public final class LoxOps {
         if (key instanceof Boolean) {
             return (Boolean)key ? 1231 : 1237;
         }
-        // Fold the Int's bits exactly as value.cpp's hashValue does. Without
-        // this branch a Long key would take the Instance path below.
+        // Fold the Int's 64 bits to 32. Without this branch a Long key would
+        // take the Instance path below.
         if (key instanceof Long) {
             long bits = (Long)key;
             return (int)(bits ^ (bits >>> 32));
@@ -670,8 +672,8 @@ public final class LoxOps {
     }
 
     private static int foldDouble(double d) {
-        // Match value.cpp's hashValue number path: mix the 64-bit bits to
-        // 32 bits, with -0.0 canonicalized to +0.0.
+        // Fold the 64 bits to 32, with -0.0 canonicalized to +0.0, so the two
+        // equal zeros give one bucket key.
         if (d == 0.0) {
             d = 0.0;
         }

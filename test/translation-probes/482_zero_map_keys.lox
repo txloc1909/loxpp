@@ -1,0 +1,73 @@
+// -0 and 0 are equal Numbers, so they are one map key (spec/03-types.md, Map:
+// keys are looked up by value equality). The probe reads the contract of
+// __hash__ (spec/04-semantics.md, Operator Overloading) with the same Number
+// equality: two __hash__ results of -0 and 0 are the same hash, so two
+// Instance keys whose __eq__ is true and whose __hash__ returns them are one
+// key too.
+//
+// Each lookup, and each write that must find the existing key, uses the zero
+// that is not stored. A write to an existing key may keep either zero as the
+// key, so no lookup comes after such a write. `negz` is a -0 that the program
+// computes, so no lookup can pass by the bits of a constant. The output does
+// not print a Map, because the order of its entries is not defined.
+
+var negz = 0 * -1;
+
+var pos = {};
+pos[0] = "pos";
+print pos[-0];
+print pos[negz];
+print -0 in pos;
+print pos.has(negz);
+pos[negz] = "neg";
+print len(pos);
+
+var neg = {};
+neg[negz] = "neg";
+print neg[0];
+print 0 in neg;
+neg[0] = "pos";
+print len(neg);
+
+var gone = {};
+gone[-0] = "x";
+gone.del(0);
+print len(gone);
+
+var lit = {-0: "lit"};
+print lit[0];
+
+class K {
+    init(h) { this.h = h; }
+    __hash__() { return this.h; }
+    __eq__(other) { return true; }
+}
+var kpos = {};
+kpos[K(0)] = "a";
+print kpos[K(-0)];
+print K(negz) in kpos;
+kpos[K(negz)] = "b";
+print len(kpos);
+
+var kneg = {};
+kneg[K(negz)] = "c";
+print kneg[K(0)];
+kneg.del(K(0));
+print len(kneg);
+
+// STATUS: ok
+// CHECK: pos
+// CHECK: pos
+// CHECK: true
+// CHECK: true
+// CHECK: 1
+// CHECK: neg
+// CHECK: true
+// CHECK: 1
+// CHECK: 0
+// CHECK: lit
+// CHECK: a
+// CHECK: true
+// CHECK: 1
+// CHECK: c
+// CHECK: 0

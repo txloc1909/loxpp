@@ -313,6 +313,9 @@ void printValue(const Value& value);
 
 // Hash a map-valid Value. Undefined behaviour if called with an invalid key.
 uint32_t hashValue(const Value& v);
+// The bucket hash of a non-NaN Number. -0.0 and +0.0 hash alike. A map key
+// that is a Number and the Number result of a __hash__ method both use it.
+uint32_t hashNumber(Number n);
 // Returns false for NaN numbers and non-string objects.
 bool isValidMapKey(const Value& v);
 
