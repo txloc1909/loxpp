@@ -41,7 +41,27 @@ function qbeJob(): string {
 }
 
 /**
- * The job's steps in order, each with the body of its `run: |` block. A step
+ * The step keys this parser models. A step key it does not model fails the
+ * test instead of reading as a step with nothing to run: the explicit-key
+ * spelling (`? run`) and a quoted key are valid YAML, and a step before the
+ * image build that uses one would otherwise pass unseen (#881).
+ */
+const STEP_KEYS = new Set([
+  "name",
+  "uses",
+  "with",
+  "run",
+  "if",
+  "env",
+  "shell",
+  "working-directory",
+  "id",
+  "continue-on-error",
+  "timeout-minutes",
+]);
+
+/**
+ * The job's steps in order, each with the body of its `run:` block. A step
  * that only uses an action keeps its `uses:` as its name, so a check step the
  * job gains is visible wherever it sits, including before the image build.
  */
@@ -53,13 +73,21 @@ function ciSteps(job: string): CiStep[] {
       const [first, ...rest] = chunk.split("\n");
       const name = /^name: (.*)$/.exec(first) ?? /^uses: (.*)$/.exec(first);
       assert.ok(name, `a step line is neither "name:" nor "uses:": ${first}`);
+      for (const line of rest) {
+        if (!/^ {8}[^ #]/.test(line)) continue;
+        const key = /^ {8}([A-Za-z0-9_-]+) *:/.exec(line);
+        assert.ok(
+          key !== null && STEP_KEYS.has(key[1]),
+          `a step line is not a key this parser models: ${line.trim()}`,
+        );
+      }
       // Both forms of `run:` count as running something: a block scalar
       // (`run: |`) carries its body on the lines below, and an inline value is
       // the whole command. A step before the image build is only a step that
       // runs nothing when it has no `run:` key at all (#881).
-      const runAt = rest.findIndex((line) => /^ {8}run: /.test(line));
+      const runAt = rest.findIndex((line) => /^ {8}run *: /.test(line));
       if (runAt === -1) return { name: name[1].trim(), run: undefined };
-      const inline = rest[runAt].replace(/^ {8}run: /, "").trim();
+      const inline = rest[runAt].replace(/^ {8}run *: /, "").trim();
       if (inline !== "" && !/^[|>]/.test(inline)) return { name: name[1].trim(), run: inline };
       const body: string[] = [];
       for (const line of rest.slice(runAt + 1)) {
