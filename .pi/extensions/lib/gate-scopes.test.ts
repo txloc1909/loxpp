@@ -81,30 +81,31 @@ function ciSteps(job: string): CiStep[] {
           `a step line is not a key this parser models: ${line.trim()}`,
         );
       }
-      // Both forms of `run:` count as running something: a block scalar
-      // (`run: |`) carries its body on the lines below, and an inline value is
-      // the whole command. A step before the image build is only a step that
+      // Every form of `run:` counts as running something: an inline value, a
+      // block scalar (`run: |`), and a value on the line below the key. The
+      // whole value is kept, whatever its form, and the step's script is
+      // found inside it. A step before the image build is only a step that
       // runs nothing when it has no `run:` key at all (#881).
-      const runAt = rest.findIndex((line) => /^ {8}run *: /.test(line));
+      const runAt = rest.findIndex((line) => /^ {8}run *:/.test(line));
       if (runAt === -1) return { name: name[1].trim(), run: undefined };
-      const inline = rest[runAt].replace(/^ {8}run *: /, "").trim();
-      if (inline !== "" && !/^[|>]/.test(inline)) return { name: name[1].trim(), run: inline };
       const body: string[] = [];
       for (const line of rest.slice(runAt + 1)) {
-        // A block body is indented past its `run:` key at 8 spaces; the first
-        // line that is not ends it, so the prose comments above a step never
-        // count.
-        if (line.trim() !== "" && !/^ {9,}/.test(line)) break;
+        // The value sits below its key at 10 spaces or deeper. The first line
+        // that is not ends the step, so the prose comments above the next step
+        // never join the script.
+        if (line.trim() !== "" && !/^ {10,}/.test(line)) break;
         body.push(line.trim());
       }
-      return { name: name[1].trim(), run: body.join("\n") };
+      const value = [rest[runAt].replace(/^ {8}run *:/, "").trim(), ...body].join("\n").trim();
+      return { name: name[1].trim(), run: value === "" ? undefined : value };
     });
 }
 
 /**
  * The container run of a step: the `-e K=V` values it sets, and the script it
- * passes to `bash -c`. The script is the last thing in the step's run block,
- * so its closing quote ends the block.
+ * passes to `bash -c`. The script is the last thing in the step's run value,
+ * so it runs from `bash -c` to the closing quote, in whatever form the `run:`
+ * key wrote its value.
  */
 function containerRun(run: string): { env: Record<string, string>; script: string } {
   const env: Record<string, string> = {};
@@ -112,12 +113,13 @@ function containerRun(run: string): { env: Record<string, string>; script: strin
     env[match[1]] = match[2];
   }
   const at = run.indexOf("bash -c ");
-  assert.notEqual(at, -1, `a step's run block has no bash -c script:\n${run}`);
+  assert.notEqual(at, -1, `a step's run value has no bash -c script:\n${run}`);
   const quoted = run.slice(at + "bash -c ".length).trim();
   const quote = quoted[0];
   assert.ok(quote === '"' || quote === "'", `a bash -c script starts with ${quote}, not a quote`);
-  assert.equal(quoted.at(-1), quote, "a bash -c script closes its own quote");
-  const inner = quoted.slice(1, -1);
+  const end = quoted.lastIndexOf(quote);
+  assert.ok(end > 0, "a bash -c script closes its own quote");
+  const inner = quoted.slice(1, end);
   // CI escapes a double-quoted script for the shell, so `\$(nproc)` reaches
   // the container as `$(nproc)`. A single-quoted script carries no escapes.
   return { env, script: quote === '"' ? inner.replace(/\\\$/g, "$") : inner };
