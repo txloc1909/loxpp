@@ -135,7 +135,7 @@ bool ObjMap::mapGetHashed(const Value& key, uint32_t hash, const KeyEq& eq,
 }
 
 bool ObjMap::mapSetHashed(const Value& key, const Value& value, uint32_t hash,
-                          const KeyEq& eq, bool& eqFailed) {
+                          const KeyEq& eq, bool& eqFailed, bool mayShrink) {
     // Find first: an __eq__ that fails must not be followed by an insert.
     MapEntry* existing = m_map.findMutable(
         hash, [&](const MapEntry& s) { return eq(s.key, key); });
@@ -153,7 +153,7 @@ bool ObjMap::mapSetHashed(const Value& key, const Value& value, uint32_t hash,
     }
     // No equal key exists, so an identity match cannot miss it. No user code
     // runs here, so the locked map cannot change between the find and the set.
-    m_map.ensureRoom();
+    m_map.ensureRoom(mayShrink);
     if (barrier::active(c)) {
         c->barrierEntry(this, barrier::nil(), value);
     }
@@ -163,7 +163,7 @@ bool ObjMap::mapSetHashed(const Value& key, const Value& value, uint32_t hash,
 }
 
 bool ObjMap::mapDelHashed(const Value& key, uint32_t hash, const KeyEq& eq,
-                          bool& eqFailed) {
+                          bool& eqFailed, bool mayShrink) {
     MapEntry* existing = m_map.findMutable(
         hash, [&](const MapEntry& s) { return eq(s.key, key); });
     if (eqFailed || existing == nullptr) {
@@ -175,5 +175,8 @@ bool ObjMap::mapDelHashed(const Value& key, uint32_t hash, const KeyEq& eq,
     }
     m_map.removeAt(existing);
     ++version;
+    if (mayShrink) {
+        m_map.shrinkIfSparse();
+    }
     return true;
 }

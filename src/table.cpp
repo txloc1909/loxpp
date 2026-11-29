@@ -7,6 +7,9 @@
 Table::Table(VmAllocator<Entry> alloc) : m_map(alloc) {}
 
 bool Table::set(ObjString* key, Value value) {
+    // A table that Table::del left sparse shrinks here (the intern table loses
+    // Strings in the sweep, which must not allocate).
+    m_map.ensureRoom();
     return m_map.set(Entry{key, value});
 }
 

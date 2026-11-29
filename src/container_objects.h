@@ -376,18 +376,16 @@ struct ObjMap : public Obj {
     // set true by the callback when a user __eq__ produced an error; a set or
     // del then leaves the map unchanged, so a failed key comparison cannot
     // mutate the map. A set and a del can both collect, so the caller roots
-    // the map and the key.
+    // the map and the key. With `mayShrink` false (a print is in progress, and
+    // it walks the buckets of the Map that it renders) a set or a del changes
+    // the layout only when the table is full; the Map shrinks at a later set
+    // or del.
     bool mapSetHashed(const Value& key, const Value& value, uint32_t hash,
-                      const KeyEq& eq, bool& eqFailed);
+                      const KeyEq& eq, bool& eqFailed, bool mayShrink);
     bool mapGetHashed(const Value& key, uint32_t hash, const KeyEq& eq,
                       Value& out) const;
-    // It does not shrink the buckets: Runtime::mapDelKey calls
-    // shrinkIfSparse() after it, unless a print is in progress.
     bool mapDelHashed(const Value& key, uint32_t hash, const KeyEq& eq,
-                      bool& eqFailed);
-    // Shrinks buckets that removals left sparse (CoreHashMap::shrinkIfSparse).
-    // It can collect, so the caller roots this ObjMap.
-    void shrinkIfSparse() { m_map.shrinkIfSparse(); }
+                      bool& eqFailed, bool mayShrink);
 
   private:
     [[nodiscard]] Collector* collector() const {

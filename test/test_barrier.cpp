@@ -202,13 +202,13 @@ TEST(BarrierTest, AHashedMapStoreReportsTheKeyAndTheValueItReplaces) {
     r.arm(true);
     bool failed = false;
     ObjMap::KeyEq eq = [](const Value& a, const Value& b) { return a == b; };
-    map->mapSetHashed(ref(k), ref(v2), hashValue(ref(k)), eq, failed);
+    map->mapSetHashed(ref(k), ref(v2), hashValue(ref(k)), eq, failed, true);
     ASSERT_EQ(r.rec->stores.size(), 2u);
     EXPECT_EQ(as<Obj*>(r.rec->stores[0].oldv), k);
     EXPECT_EQ(as<Obj*>(r.rec->stores[1].oldv), v1);
     EXPECT_EQ(as<Obj*>(r.rec->stores[1].newv), v2);
     r.rec->stores.clear();
-    map->mapDelHashed(ref(k), hashValue(ref(k)), eq, failed);
+    map->mapDelHashed(ref(k), hashValue(ref(k)), eq, failed, true);
     ASSERT_EQ(r.rec->stores.size(), 2u);
     EXPECT_EQ(as<Obj*>(r.rec->stores[0].oldv), k);
     EXPECT_EQ(as<Obj*>(r.rec->stores[1].oldv), v2);

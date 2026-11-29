@@ -162,12 +162,15 @@ class CoreHashMap {
         ++m_dead;
     }
 
-    // Rehashes now if the next set would. A set after this call does not
-    // allocate, so no collection can start between a barrier and the store.
-    void ensureRoom() {
+    // Rehashes now if the table is full, or sparse when `mayShrink`. A set
+    // after this call does not allocate, so no collection can start between a
+    // barrier and the store. With `mayShrink` false the layout changes only
+    // when the table must grow: a walk of the buckets that runs user code
+    // (the print of a Map) is in progress.
+    void ensureRoom(bool mayShrink = true) {
         // A collection inside the allocation can remove entries (the sweep
         // of the intern table) and leave the new buffer sparse, so test again.
-        while (full() || sparse()) {
+        while (full() || (mayShrink && sparse())) {
             rehash(capacityFor(m_count));
         }
     }
@@ -193,7 +196,8 @@ class CoreHashMap {
     }
 
     // Insert or update entry e. Returns true if e's key was newly inserted.
-    // May rehash (and allocate via Alloc) first; see ensureRoom().
+    // It grows a full table (and allocates via Alloc); it never shrinks one,
+    // so the caller decides that with ensureRoom().
     bool set(const Entry& e) {
         return set(e, [&](const Entry& s) { return Policy::keyMatch(s, e); });
     }
@@ -202,7 +206,7 @@ class CoreHashMap {
     // VM map path uses this so an Instance key can dispatch user __eq__.
     template <typename KeyMatch>
     bool set(const Entry& e, KeyMatch match) {
-        ensureRoom();
+        ensureRoom(false);
         Entry* slot = findSlotIn(m_buckets, m_cap, Policy::hashOf(e), match);
         const bool wasEmpty = Policy::isEmpty(*slot);
         const bool wasTombstone = !wasEmpty && Policy::isTombstone(*slot);
