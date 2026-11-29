@@ -7,20 +7,41 @@
  * gate-scopes.test.ts can import them without loading the pi extension API.
  *
  * The script text is not a copy of CI's YAML by hand-count alone: the test
- * compares the script names of each `qbe` step against the `QBE toolchain`
- * job of .github/workflows/ci.yml, so a step CI gains or loses fails the
- * test instead of the next QBE node's checkpoint.
+ * compares every step of the `qbe` scope against the `QBE toolchain` job of
+ * .github/workflows/ci.yml, command for command, so a step CI gains, loses,
+ * or changes fails the test instead of the next QBE node's checkpoint.
  */
 
 export const GATE_SCOPES = ["native", "backend", "qbe"] as const;
 export type GateScope = (typeof GATE_SCOPES)[number];
 
-/** The image each scope runs in. AGENTS.md's task loop builds the first two. */
+/** The image each scope runs in. `gateImageBuildCommand` builds any of them. */
 export const GATE_IMAGES: Record<GateScope, string> = {
   native: "loxpp-dev-env",
   backend: "loxpp-dev-env-managed",
   qbe: "loxpp-dev-qbe",
 };
+
+/** The Dockerfile stage each scope's image comes from. */
+export const GATE_IMAGE_TARGETS: Record<GateScope, string> = {
+  native: "dev",
+  backend: "dev-managed",
+  qbe: "dev-qbe",
+};
+
+/** The command that builds one scope's image, as AGENTS.md's task loop does. */
+export function gateImageBuildCommand(scope: GateScope): string {
+  return `podman build --target ${GATE_IMAGE_TARGETS[scope]} -t ${GATE_IMAGES[scope]} .`;
+}
+
+/**
+ * The preflight failure for a missing image. The message carries the build
+ * command itself, from the scope: a node reads it from the tool result and
+ * does not have to find a document that names its image.
+ */
+export function missingImageMessage(scope: GateScope): string {
+  return `The ${GATE_IMAGES[scope]} image is missing. Run \`${gateImageBuildCommand(scope)}\`, then re-run the gate.`;
+}
 
 // A debug gate must configure from a cache that no other scope wrote, because
 // the debug preset and the release preset disagree about more than the build
@@ -73,14 +94,41 @@ python3 tools/diff_runtimes.py build/loxpp tools/loxpp_jvm.sh \\
 /**
  * The steps of CI's `QBE toolchain` job, in the job's own order, with the
  * build prefix of each step lifted out: the gate builds once, before the
- * steps. Each step's name is the CI step's name, so the drift test compares
- * the two lists position by position.
+ * steps. Each step's name is the CI step's name, and its environment is the
+ * `-e` set of the CI step's container run, so the drift test compares the
+ * two lists position by position, command for command.
  *
  * The build is the release preset, because a debug build's output carries
  * LOXPP_DEBUG_PRINT_CODE's bytecode trace and every comparison with the
  * QBE-compiled binary would then "diverge" (AGENTS.md, task loop).
  */
-export const QBE_GATE_STEPS: readonly { name: string; script: string }[] = [
+export interface QbeGateStep {
+  name: string;
+  /**
+   * The environment the job's container run sets for this step. The gate
+   * exports it before the step and unsets it after: CI starts every step in a
+   * fresh container, and the gate's single shell must do the same by hand.
+   */
+  env?: Readonly<Record<string, string>>;
+  /** The step's commands, without CI's build prefix. */
+  script: string;
+}
+
+/**
+ * One step's text inside the gate script: the step's environment, its
+ * commands, and the environment restored, so the step after it starts from
+ * the clean environment a fresh CI container has.
+ */
+export function qbeStepText(step: QbeGateStep): string {
+  const env = Object.entries(step.env ?? {});
+  return [
+    ...env.map(([key, value]) => `export ${key}=${value}`),
+    step.script,
+    ...env.map(([key]) => `unset ${key}`),
+  ].join("\n");
+}
+
+export const QBE_GATE_STEPS: readonly QbeGateStep[] = [
   {
     name: "Check QBE toolchain",
     script: `tools/check_qbe_toolchain.sh`,
@@ -106,6 +154,10 @@ export const QBE_GATE_STEPS: readonly { name: string; script: string }[] = [
     script: `tools/check_qbe_s6_errors.sh`,
   },
   {
+    name: "Check the fault table - QBE",
+    script: `python3 tools/check_fault_table.py --consumers qbe`,
+  },
+  {
     name: "Check QBE probes (S7)",
     script: `tools/check_qbe_probes.sh`,
   },
@@ -115,7 +167,7 @@ export const QBE_GATE_STEPS: readonly { name: string; script: string }[] = [
   },
   {
     name: "QBE differential suite - compile errors",
-    script: `python3 tools/diff_runtimes.py build/loxpp tools/loxpp_qbe.sh \
+    script: `python3 tools/diff_runtimes.py build/loxpp tools/loxpp_qbe.sh \\
   test/compile-errors/ --compile-errors`,
   },
   {
@@ -128,15 +180,15 @@ export const QBE_GATE_STEPS: readonly { name: string; script: string }[] = [
   },
   {
     name: "QBE differential suite - full example corpus",
-    // LOXPP_GC unset: the QBE runner must run the default collector.
-    script: `unset LOXPP_GC
-python3 tools/check_gc_collector_runs.py tools/loxpp_qbe.sh incremental
+    // LOXPP_GC unset: the QBE runner must run the default collector. The
+    // container starts without it, and the stw step below unsets its own.
+    script: `python3 tools/check_gc_collector_runs.py tools/loxpp_qbe.sh incremental
 python3 tools/diff_runtimes.py build/loxpp tools/loxpp_qbe.sh examples/`,
   },
   {
     name: "QBE with the stw collector",
-    script: `export LOXPP_GC=stw
-python3 tools/check_gc_collector_runs.py tools/loxpp_qbe.sh stw
+    env: { LOXPP_GC: "stw" },
+    script: `python3 tools/check_gc_collector_runs.py tools/loxpp_qbe.sh stw
 python3 tools/diff_runtimes.py build/loxpp tools/loxpp_qbe.sh examples/
 tools/check_qbe_s8_promotion.sh`,
   },
@@ -168,12 +220,13 @@ echo "OK: standalone binary embeds its source and exposes args()"`,
   },
   {
     name: "QBE differential suite - full example corpus through the self-hosted interpreter",
+    env: { LANGUAGE: "LOXPP" },
     // bench_jump_table.lox is left out by name, not through an exclusion
     // file: a 5,000,000-iteration microbenchmark, interpreted twice over,
     // does not finish inside this step's timeout on either side — measured,
     // not a QBE defect.
     script: `files=$(find examples -maxdepth 1 -name "*.lox" ! -name "bench_jump_table.lox" | sort)
-LANGUAGE=LOXPP python3 tools/diff_runtimes.py bootstrap/lox_wrapper.sh \\
+python3 tools/diff_runtimes.py bootstrap/lox_wrapper.sh \\
   tools/loxpp_qbe_bootstrap.sh $files --timeout 60`,
   },
   {
@@ -182,12 +235,13 @@ LANGUAGE=LOXPP python3 tools/diff_runtimes.py bootstrap/lox_wrapper.sh \\
   },
   {
     name: "QBE differential suite - bootstrap wrapper NUL and last-line probes",
-    script: `LANGUAGE=LOXPP python3 tools/diff_runtimes.py build/loxpp tools/loxpp_qbe_bootstrap.sh \\
+    env: { LANGUAGE: "LOXPP" },
+    script: `python3 tools/diff_runtimes.py build/loxpp tools/loxpp_qbe_bootstrap.sh \\
   test/translation-probes/32_string_nul.lox \\
   test/translation-probes/56_file_nul.lox \\
   test/translation-probes/bootstrap-only/stdout_no_trailing_newline.lox \\
   --timeout 300
-if LANGUAGE=LOXPP LOXPP_BIN=/nonexistent tools/loxpp_qbe_bootstrap.sh \\
+if LOXPP_BIN=/nonexistent tools/loxpp_qbe_bootstrap.sh \\
     test/translation-probes/32_string_nul.lox >/dev/null 2>&1; then
   echo "the QBE bootstrap wrapper exited 0 when its host failed" >&2
   exit 1
@@ -199,7 +253,7 @@ const QBE_SCRIPT = `set -e
 cd /workspace
 ${RELEASE_CONFIGURE}
 cmake --build build
-${QBE_GATE_STEPS.map((step) => step.script).join("\n")}`;
+${QBE_GATE_STEPS.map(qbeStepText).join("\n")}`;
 
 const SCRIPTS: Record<GateScope, string> = {
   native: NATIVE_SCRIPT,

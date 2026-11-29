@@ -138,6 +138,28 @@ const SCENARIOS = {
       shimArgvIncludes: ["loxpp-dev-qbe", "tools/check_qbe_s8_promotion.sh"],
     },
   },
+  // A missing gate image. The preflight message must name the command that
+  // builds that scope's image: a fresh QBE node reads it from the tool result,
+  // and AGENTS.md's task loop does not name dev-qbe (#882).
+  missing_image: {
+    step: (turn) =>
+      turn === 0
+        ? { tool: { name: "write", args: { path: "work.txt", content: "v0" } } }
+        : turn % 2 === 1
+          ? { text: `thinking ${turn}` }
+          : { tool: { name: "loxpp_gate", args: { scope: "qbe" } } },
+    gate: "no-image",
+    expect: {
+      stop: "the gate failed the same way 3 times",
+      gateRuns: 3,
+      // The preflight refuses before any container starts.
+      shimRuns: 0,
+      toolResultIncludes: [
+        "The loxpp-dev-qbe image is missing",
+        "podman build --target dev-qbe -t loxpp-dev-qbe .",
+      ],
+    },
+  },
   // A tree-changing turn on every turn with no gate run: the idle cap never
   // fires, so only the total-turn backstop can stop it.
   endless_edits: {
@@ -218,7 +240,7 @@ function writePodmanShim(dir, mode) {
     `#!/bin/sh
 case "$1" in
   --version) echo "podman version 5.0.0"; exit 0 ;;
-  image) exit 0 ;;
+  image) if [ "${mode}" = no-image ]; then exit 1; fi; exit 0 ;;
   rm)
     r=$(cat "${counter}.rm" 2>/dev/null || echo 0)
     echo "$((r + 1))" > "${counter}.rm"

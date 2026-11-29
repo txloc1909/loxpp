@@ -108,9 +108,12 @@ TOOLS = (
          lambda r: py("check_compile_error_cases.py") + ["--native", r[0]]),
     Tool("lsp_smoke.py", 1,
          lambda r: py("lsp_smoke.py") + [r[0]]),
-    Tool("check_fault_table.py", 3,
+    # Every consumer is named, because a slot the tool does not select is a
+    # runner it never checks.
+    Tool("check_fault_table.py", 4,
          lambda r: py("check_fault_table.py")
-         + ["--native", r[0], "--jvm", r[1], "--bootstrap", r[2], "--only", "arithmetic_type_error"]),
+         + ["--native", r[0], "--jvm", r[1], "--bootstrap", r[2], "--qbe", r[3],
+            "--consumers", "jvm,bootstrap,qbe", "--only", "arithmetic_type_error"]),
     Tool("check_file_durability.sh", 1,
          lambda r: ["bash", str(TOOLS_DIR / "check_file_durability.sh"), r[0]]),
     Tool("count_instructions.py", 1,

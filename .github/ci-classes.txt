@@ -150,7 +150,7 @@ path tools/*jvm*                               jvm
 path tools/*_lox_rt.sh                         jvm
 path tools/toolchain_smoke/**                  jvm
 path tools/check_managed_toolchains.sh         jvm
-path tools/check_fault_table.py                jvm
+path tools/check_fault_table.py                jvm,qbe
 path tools/*qbe*                               qbe
 path tools/qbe_rt_smoke/**                     qbe
 path tools/spec-probe-xfail/tree-sitter.txt    tree-sitter
@@ -279,6 +279,13 @@ script-ignore tools/diff_runtimes.py tools/jvm_excluded_examples.txt
 script-ignore tools/check_print_lines.py tools/loxpp_*.sh
 script-ignore tools/check_spec_probes.py tools/loxpp_*.sh
 script-ignore tools/check_examples.py tools/jvm_excluded_examples.txt
+# check_fault_table.py names each consumer's default runner as text. A run
+# compares only the consumers that --consumers names, so the QBE job reads
+# neither the JVM runner nor its jar builder, and the JVM job reads no QBE
+# runner.
+script-ignore tools/check_fault_table.py tools/loxpp_jvm.sh
+script-ignore tools/check_fault_table.py tools/build_lox_rt.sh
+script-ignore tools/check_fault_table.py tools/loxpp_qbe.sh
 # These two checks hold a copy of the reserved words of the spec. They do not
 # read the spec, so a change of the spec does not change their result.
 script-ignore tools/check_nvim_syntax.py spec/01-lexical.md
