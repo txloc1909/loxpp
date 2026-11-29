@@ -407,15 +407,25 @@ test("a parent pid that another process holds does not keep the gate alive", { t
     const proc = wrapper(b, parent.pid!);
     const done = finish(proc);
     try {
-      await waitFor("the container to start", () => fs.existsSync(b.marker));
-      const clientPid = await clientPidOf(b);
       // The stand-in parent answers `kill -0` and `ps -o stat=` for the whole
       // test, so nothing but the start-time comparison can read it as a dead
       // parent. A wrapper without that comparison polls for as long as it lives.
-      await waitFor("the wrapper to end", async () => !alive(proc.pid!));
+      await waitFor("the wrapper to end", () => !alive(proc.pid!));
+      // The removal is held by the call log, not by the marker file: the watch
+      // reads the parent as gone at its first check, so the container can be
+      // created and removed between two polls of a marker that lives a few
+      // milliseconds. A wait on that marker fails at random when the code is
+      // right.
+      const log = await calls(b);
+      const runAt = log.findIndex((line) => line.startsWith("run"));
+      assert.ok(runAt >= 0, `the gate started a container, got: ${log.join(" | ")}`);
+      const post = log.slice(runAt + 1);
+      assert.ok(
+        post.some((line) => line.startsWith(`rm -f --time 0 ${b.name}`)),
+        `a removal of ${b.name} follows the gate, got: ${post.join(" | ")}`,
+      );
       assert.equal(fs.existsSync(b.marker), false, "the container is removed");
       assert.equal(alive(parent.pid!), true, "the gate ended while the pid it watched still answered");
-      await waitFor("the client to end", () => !alive(clientPid));
     } finally {
       proc.kill("SIGKILL");
       parent.kill("SIGKILL");
