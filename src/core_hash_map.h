@@ -165,8 +165,9 @@ class CoreHashMap {
     // Rehashes now if the table is full, or sparse when `mayShrink`. A set
     // after this call does not allocate, so no collection can start between a
     // barrier and the store. With `mayShrink` false the layout changes only
-    // when the table must grow: a walk of the buckets that runs user code
-    // (the print of a Map) is in progress.
+    // when the table is full (it then grows, or compacts its tombstones at
+    // the same capacity): a walk of the buckets that runs user code (the
+    // print of a Map) is in progress.
     void ensureRoom(bool mayShrink = true) {
         // A collection inside the allocation can remove entries (the sweep
         // of the intern table) and leave the new buffer sparse, so test again.

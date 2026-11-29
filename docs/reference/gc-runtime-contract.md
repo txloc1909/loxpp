@@ -251,9 +251,11 @@ The rules of a mutator:
   The shrink allocates, so it runs after the hook and the removal: a mark
   that starts inside it does not see the removed entry. A removal from a
   Table never allocates. A removal or an insert through the VM while a
-  print is in progress does not shrink the Map (an insert into a full Map
-  still grows it), because the print walks the buckets of the Map that it
-  renders; the next removal or insert after the print shrinks it.
+  print is in progress does not shrink the Map, because the print walks the
+  buckets of the Map that it renders; the next removal or insert after the
+  print shrinks it. An insert into a full Map still rehashes it (it grows,
+  or compacts its tombstones at the same capacity), and the print can then
+  show a key twice or not at all; it never reads freed buckets.
   A walk of the buckets that can run user code (the print of a Map) holds no
   reference into them across that code.
 - The hooks have one old value and one new value. A store that removes an
