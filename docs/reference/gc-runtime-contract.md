@@ -250,7 +250,11 @@ The rules of a mutator:
 - A removal from a Map can shrink its buckets (`CoreHashMap::shrinkIfSparse`).
   The shrink allocates, so it runs after the hook and the removal: a mark
   that starts inside it does not see the removed entry. A removal from a
-  Table never allocates.
+  Table never allocates. A removal through the VM while a print is in
+  progress does not shrink, because the print walks the buckets of the Map
+  that it renders; the next removal or insert after the print shrinks it.
+  A walk of the buckets that can run user code (the print of a Map) holds no
+  reference into them across that code.
 - The hooks have one old value and one new value. A store that removes an
   entry of a Table or a Map, or that replaces its key, calls the hook twice:
   first for the key as a `Value`, then for the value.
