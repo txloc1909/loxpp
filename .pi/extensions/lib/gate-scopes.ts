@@ -7,15 +7,15 @@
  * gate-scopes.test.ts can import them without loading the pi extension API.
  *
  * The script text is not a copy of CI's YAML by hand-count alone: the test
- * compares the script names of each `qbe` step against the `QBE toolchain`
- * job of .github/workflows/ci.yml, so a step CI gains or loses fails the
- * test instead of the next QBE node's checkpoint.
+ * compares every step of the `qbe` scope against the `QBE toolchain` job of
+ * .github/workflows/ci.yml, command for command, so a step CI gains, loses,
+ * or changes fails the test instead of the next QBE node's checkpoint.
  */
 
 export const GATE_SCOPES = ["native", "backend", "qbe"] as const;
 export type GateScope = (typeof GATE_SCOPES)[number];
 
-/** The image each scope runs in. AGENTS.md's task loop builds the first two. */
+/** The image each scope runs in. `gateImageBuildCommand` builds any of them. */
 export const GATE_IMAGES: Record<GateScope, string> = {
   native: "loxpp-dev-env",
   backend: "loxpp-dev-env-managed",
