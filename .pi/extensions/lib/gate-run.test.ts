@@ -40,7 +40,12 @@ case "$1" in
     exit 0 ;;
   run)
     printf '%s\\n' "$flat" >> "$FAKE_LOG"
-    printf '%s\\n' "$FAKE_PID" > "$FAKE_PIDFILE"
+    # The shell's own pid, and not an environment value: node passes an
+    # environment value through untouched, so a box that set the two dollar
+    # signs in its environment would give this shell those two characters
+    # instead of its pid, and the tests that watch the client end would then
+    # wait on a value that is not a pid.
+    printf '%s\\n' "$$" > "$FAKE_PIDFILE"
     : > "$FAKE_MARKER"
     printf '%s\\n' "\${FAKE_OUT:-gate output}"
     [ -n "\${FAKE_IGNORE_TERM:-}" ] && trap '' TERM
@@ -100,7 +105,6 @@ async function box(extra: Record<string, string> = {}): Promise<Box> {
       FAKE_MARKER: marker,
       FAKE_PIDFILE: pidfile,
       FAKE_RMCOUNT: rmcount,
-      FAKE_PID: "$$",
       ...extra,
     },
   };
@@ -292,7 +296,15 @@ async function killParent(parent: ChildProcess): Promise<void> {
   await exited;
 }
 
-const clientPidOf = async (b: Box): Promise<number> => Number.parseInt((await readOr(path.join(b.dir, "client.pid"))).trim(), 10);
+const clientPidOf = async (b: Box): Promise<number> => {
+  // A file that does not hold a pid fails here and names itself. A wait on a
+  // value that is not a pid passes at its first check, so a box whose fake
+  // wrote something else would silently check nothing.
+  const raw = (await readOr(path.join(b.dir, "client.pid"))).trim();
+  const pid = Number.parseInt(raw, 10);
+  assert.ok(Number.isInteger(pid) && pid > 1, `the client pid file must hold a pid, and got ${JSON.stringify(raw)}`);
+  return pid;
+};
 
 test("the gate argv names the container and the wrapper removes it", () => {
   const name = gateContainerName(4242, "c0ffee01");
