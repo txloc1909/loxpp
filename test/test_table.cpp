@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -482,4 +484,60 @@ TEST_F(StringInternTest, SingleCharStringsAllInternable) {
         ObjString* p = internString(std::string(1, c));
         EXPECT_EQ(p, ptrs[c - 'a']) << "Mismatch for '" << c << "'";
     }
+}
+
+// ============================================================
+// The capacity follows the keys that the table holds now
+// ============================================================
+
+// The live strings here have their real hash, so the table spreads them.
+static ObjString* rootedString(MemoryManager& mm, const std::string& s) {
+    ObjString* obj = mm.makeString(s);
+    mm.pushTempRoot(obj);
+    return obj;
+}
+
+// A window of 500 keys that moves: each new key removes the oldest one. The
+// live count stays at 500, so the table is never sparse. A rehash that takes
+// its capacity from the live count compacts the tombstones; a rehash that
+// doubles makes the capacity follow every key that was ever inserted.
+TEST(TableCapacityTest, AMovingWindowOfKeysKeepsTheCapacityBounded) {
+    MemoryManager mm;
+    Table t{VmAllocator<Entry>{&mm}};
+    std::deque<ObjString*> window;
+    int largest = 0;
+    for (int i = 0; i < 20000; ++i) {
+        ObjString* k = rootedString(mm, "w" + std::to_string(i));
+        t.set(k, Value{1.0});
+        window.push_back(k);
+        if (window.size() > 500) {
+            ASSERT_TRUE(t.del(window.front()));
+            window.pop_front();
+        }
+        largest = std::max(largest, t.capacity());
+    }
+    // 501 live keys at most, and 2048 buckets hold twice that count within
+    // the load limit.
+    EXPECT_LE(largest, 2048);
+    for (ObjString* k : window) {
+        Value out;
+        EXPECT_TRUE(t.get(k, out));
+    }
+}
+
+// The sweep removes dead Strings from the intern table and must not
+// allocate there, so the table shrinks at its next insert. Without that,
+// its buckets stay sized for every String that was ever live.
+TEST(TableCapacityTest, TheInternTableGivesBackTheBucketsOfDeadStrings) {
+    MemoryManager mm;
+    mm.collectGarbage();
+    const std::size_t base = mm.bytesAllocated;
+    for (int i = 0; i < 200000; ++i) {
+        mm.makeString("short" + std::to_string(i));
+    }
+    mm.collectGarbage();
+    ObjString* next = rootedString(mm, "next");
+    // The table of 200000 Strings has 524288 buckets of 16 bytes (8 MiB).
+    EXPECT_LT(mm.bytesAllocated, base + 64 * 1024);
+    EXPECT_EQ(mm.findString("next"), next);
 }

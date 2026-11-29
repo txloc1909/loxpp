@@ -1,5 +1,7 @@
 // test_map.cpp — Tests for the Map type: literals, indexing, methods, GC.
 
+#include "container_objects.h"
+#include "memory_manager.h"
 #include "test_harness.h"
 #include <gtest/gtest.h>
 
@@ -549,4 +551,83 @@ TEST(Map, BoundNativeMethodArgumentPassing) {
     )"),
               InterpretResult::OK);
     EXPECT_EQ(h.getGlobalStr("r"), "[y]");
+}
+
+// ---------------------------------------------------------------------------
+// Capacity: the buckets follow the keys that the Map holds now
+// ---------------------------------------------------------------------------
+
+static int globalMapCapacity(const VMTestHarness& h, const std::string& name) {
+    std::optional<Value> v = h.getGlobal(name);
+    if (!v || !isMap(*v)) {
+        return -1;
+    }
+    return asObjMap(as<Obj*>(*v))->entries().capacity();
+}
+
+// 10000 keys need 16384 buckets. The del of the VM (mapDelHashed) shrinks the
+// Map when most keys go, also when no insert follows.
+TEST(MapCapacity, ADelOfTheVmShrinksAMapWhenMostKeysGo) {
+    VMTestHarness h;
+    ASSERT_EQ(h.run(R"(
+        var m = {};
+        var i = 0;
+        while (i < 10000) { m[i] = i; i = i + 1; }
+        i = 10;
+        while (i < 10000) { m.del(i); i = i + 1; }
+        var n = len(m);
+        var sum = 0;
+        i = 0;
+        while (i < 10) { sum = sum + m[i]; i = i + 1; }
+    )"),
+              InterpretResult::OK);
+    EXPECT_EQ(h.getGlobalStr("n"), "10");
+    EXPECT_EQ(h.getGlobalStr("sum"), "45");
+    EXPECT_LE(globalMapCapacity(h, "m"), 128);
+}
+
+// Rounds of new keys that all go again, as a server that sees a new set of
+// channels each round. The capacity follows one round, not all of them.
+TEST(MapCapacity, RoundsOfNewKeysKeepTheCapacityOfOneRound) {
+    VMTestHarness h;
+    ASSERT_EQ(h.run(R"(
+        var m = {};
+        var next = 0;
+        var round = 0;
+        while (round < 10) {
+            var i = 0;
+            while (i < 1000) { m["k" + str(next + i)] = true; i = i + 1; }
+            if (round < 9) {
+                i = 0;
+                while (i < 1000) { m.del("k" + str(next + i)); i = i + 1; }
+            }
+            next = next + 1000;
+            round = round + 1;
+        }
+        var n = len(m);
+    )"),
+              InterpretResult::OK);
+    EXPECT_EQ(h.getGlobalStr("n"), "1000");
+    EXPECT_LE(globalMapCapacity(h, "m"), 2048);
+}
+
+// The scalar path (mapDel), which the natives use, shrinks the Map too.
+TEST(MapCapacity, MapDelShrinksAMapWhenMostKeysGo) {
+    MemoryManager mm;
+    auto* map = mm.create<ObjMap>(nullptr, VmAllocator<MapEntry>{&mm});
+    mm.pushTempRoot(map);
+    for (int i = 0; i < 10000; ++i) {
+        map->mapSet(Value{static_cast<double>(i)}, Value{1.0});
+    }
+    ASSERT_EQ(map->entries().capacity(), 16384);
+    for (int i = 10; i < 10000; ++i) {
+        ASSERT_TRUE(map->mapDel(Value{static_cast<double>(i)}));
+    }
+    EXPECT_EQ(map->entries().count(), 10);
+    EXPECT_LE(map->entries().capacity(), 128);
+    for (int i = 0; i < 10; ++i) {
+        Value out;
+        EXPECT_TRUE(map->mapGet(Value{static_cast<double>(i)}, out));
+    }
+    mm.popTempRoot();
 }
