@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Differential fault test across three consumers: native (build/loxpp), the
-JVM backend (tools/loxpp_jvm.sh), and the bootstrap interpreter
-(bootstrap/lox_wrapper.sh).
+Differential fault test across four consumers: native (build/loxpp), the JVM
+backend (tools/loxpp_jvm.sh), the bootstrap interpreter
+(bootstrap/lox_wrapper.sh), and the QBE backend (tools/loxpp_qbe.sh).
 
 For every row of spec/04-semantics.md's Runtime Errors table (the catchable
 faults) and its Halting Faults table, plus the five Error-as-receiver
@@ -25,16 +25,23 @@ Before the table, each consumer's default command must run one trivial
 program. A consumer that cannot start (a corrupt runtime jar, a missing
 jasmin, a broken bootstrap wrapper) prints no marker and exits non-zero,
 which classify() would otherwise read as a halting fault. A custom
---native/--jvm/--bootstrap command that is not the default path owns its
+--native/--jvm/--bootstrap/--qbe command that is not the default path owns its
 startup: the caller may use a tracer, /bin/true, or another build layout,
 so the tool does not check that command.
 
 A row's `skip` set leaves a consumer out of one row. It names the open issue
 that tracks the defect.
 
+--consumers selects the consumers compared against native. The JVM and the
+bootstrap interpreter are in the set by default, and `qbe` joins them when
+the caller names it: a job's image carries only its own backend's toolchain,
+so a consumer whose toolchain is absent must not be in the default set of
+another job. Native is always the oracle.
+
 Usage:
     tools/check_fault_table.py [--native PATH] [--jvm PATH]
-                                [--bootstrap PATH] [--timeout SECONDS]
+                                [--bootstrap PATH] [--qbe PATH]
+                                [--consumers LIST] [--timeout SECONDS]
 
 Exits 0 when every non-skipped (row, consumer) pair conforms. Exits 1 and
 prints every mismatch otherwise. Exits 2 and names the problem when an
@@ -57,16 +64,26 @@ SPEC_PATH = REPO_ROOT / "spec" / "04-semantics.md"
 DEFAULT_NATIVE = REPO_ROOT / "build" / "loxpp"
 DEFAULT_JVM = REPO_ROOT / "tools" / "loxpp_jvm.sh"
 DEFAULT_BOOTSTRAP = REPO_ROOT / "bootstrap" / "lox_wrapper.sh"
+DEFAULT_QBE = REPO_ROOT / "tools" / "loxpp_qbe.sh"
 DEFAULT_JVM_RT_JAR = REPO_ROOT / "runtime" / "jvm" / "lox-rt.jar"
 
 NATIVE = "native"
 JVM = "jvm"
 BOOTSTRAP = "bootstrap"
+QBE = "qbe"
+
+# Every consumer except native, in the order a report lists them. Native is the
+# oracle, so it is never one of the compared consumers. The default set leaves
+# QBE out: only the QBE job's image carries the QBE toolchain, so a run there
+# names it, and a run in another job's image does not.
+OTHER_CONSUMERS = (JVM, BOOTSTRAP, QBE)
+DEFAULT_CONSUMERS = (JVM, BOOTSTRAP)
 
 CONSUMER_DEFAULT_PATHS = {
     NATIVE: DEFAULT_NATIVE,
     JVM: DEFAULT_JVM,
     BOOTSTRAP: DEFAULT_BOOTSTRAP,
+    QBE: DEFAULT_QBE,
 }
 
 # A row's program prints these markers (never "kind"/"type" text that a
@@ -1410,20 +1427,39 @@ def main() -> None:
     parser.add_argument("--native", default=str(DEFAULT_NATIVE))
     parser.add_argument("--jvm", default=str(DEFAULT_JVM))
     parser.add_argument("--bootstrap", default=str(DEFAULT_BOOTSTRAP))
+    parser.add_argument("--qbe", default=str(DEFAULT_QBE))
     parser.add_argument("--timeout", type=float, default=30.0)
+    parser.add_argument(
+        "--consumers",
+        default=",".join(DEFAULT_CONSUMERS),
+        help="comma-separated consumers to compare against native (default: "
+        + ",".join(DEFAULT_CONSUMERS)
+        + "; selectable: "
+        + ",".join(OTHER_CONSUMERS)
+        + ")",
+    )
     parser.add_argument(
         "--only", default=None, help="run only rows whose name contains this substring (for debugging)"
     )
     args = parser.parse_args()
-    require_jvm_rt_jar(args.jvm)
-    for runner in (args.native, args.jvm, args.bootstrap):
+    selected = [name.strip() for name in args.consumers.split(",") if name.strip()]
+    unknown = [name for name in selected if name not in OTHER_CONSUMERS]
+    if unknown or not selected:
+        print(
+            f"check_fault_table.py: bad --consumers value {args.consumers!r}; "
+            f"name one or more of {', '.join(OTHER_CONSUMERS)}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if JVM in selected:
+        require_jvm_rt_jar(args.jvm)
+    runners = [args.native] + [getattr(args, consumer) for consumer in selected]
+    for runner in runners:
         require_runner(runner)
 
-    commands = {
-        NATIVE: ConsumerCommand(NATIVE, [args.native]),
-        JVM: ConsumerCommand(JVM, [args.jvm]),
-        BOOTSTRAP: ConsumerCommand(BOOTSTRAP, [args.bootstrap]),
-    }
+    commands = {NATIVE: ConsumerCommand(NATIVE, [args.native])}
+    for consumer in selected:
+        commands[consumer] = ConsumerCommand(consumer, [getattr(args, consumer)])
 
     validate_row_anchors(ALL_ROWS)
 
@@ -1470,7 +1506,7 @@ def main() -> None:
 
     diverged = 0
     skipped_rows = 0
-    per_consumer_skips = {JVM: 0, BOOTSTRAP: 0}
+    per_consumer_skips = {consumer: 0 for consumer in selected}
     with tempfile.TemporaryDirectory(prefix="loxpp_fault_table_") as tmp:
         workdir = Path(tmp)
         check_consumer_startup(commands, workdir, args.timeout)
@@ -1508,7 +1544,7 @@ def main() -> None:
 
             row_ok = True
             row_notes = []
-            for consumer in (JVM, BOOTSTRAP):
+            for consumer in selected:
                 if consumer in row.skip:
                     row_notes.append(f"{consumer} SKIPPED ({row.skip[consumer]})")
                     per_consumer_skips[consumer] += 1
