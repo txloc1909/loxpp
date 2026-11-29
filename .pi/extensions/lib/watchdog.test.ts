@@ -28,7 +28,7 @@ import { buildRunScript, closeWindowArgv } from "../subagent/kitty.ts";
 import { buildPrintScript } from "../subagent/print.ts";
 import { buildGateScript, gateRunArgv } from "./gate-run.ts";
 import { START_TIMEOUT_MS, startTimeOf } from "./parent-identity.ts";
-import { PS_PROBE, shellQuote, WATCHDOG_MARKER } from "./watchdog.ts";
+import { PS_PROBE, shellQuote, WATCHDOG_MARKER, WATCH_SETTLE_S } from "./watchdog.ts";
 
 /** Fast enough for a test, and still several real poll cycles. */
 const WATCH = { watchPollS: 0.05, watchGraceS: 0.3 };
@@ -356,15 +356,23 @@ async function stopRun(run: ChildProcess, timeoutMs: number): Promise<void> {
       // The group is already gone.
     }
   }
-  await waitFor("the run's process group to end", () => {
-    if (group === undefined) return true;
-    try {
-      process.kill(group, 0);
-      return false;
-    } catch {
-      return true;
-    }
-  }, timeoutMs);
+  await waitFor("the run's process group to end", () => groupEnded(run), timeoutMs);
+}
+
+/**
+ * Whether every member of a run's group is gone. A group outlives its leader:
+ * the watcher keeps its place after the script exits, and a wait on this is how
+ * a test knows the watch has finished deciding.
+ */
+function groupEnded(run: ChildProcess): boolean {
+  const group = run.pid === undefined ? undefined : -run.pid;
+  if (group === undefined) return true;
+  try {
+    process.kill(group, 0);
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 /**
@@ -624,6 +632,19 @@ test("every script builder carries the watchdog", () => {
   // the close call's path is quoted, so it is checked by the path.
   assert.ok(watched.includes(`command '${kitten}'`), "the close call runs kitten through command");
   assert.ok(watched.includes("command cd"), "the watched run enters the caller's directory through command");
+  // The settle and the close belong to the watched run only: it is the only run
+  // with a window to keep when its own end lands just after the parent's death
+  // (#1039). A script that looks at the child one more time after the parent is
+  // gone settles first; one without a window keeps its old timing.
+  const looks = (script: string): number => script.split('pid_gone "$child" && exit 0').length - 1;
+  assert.equal(looks(watched), 3, "the watched run settles and looks at the child again before it signals");
+  for (const [name, script] of [
+    ["the unattended wrapper", unattended],
+    ["the gate wrapper", gate],
+  ]) {
+    assert.equal(looks(script), 2, `${name} has no window, so it settles for nothing`);
+  }
+  assert.ok(watched.includes(`command sleep ${WATCH_SETTLE_S}`), "the settle is the documented interval");
 });
 
 processTest("a watched run ends its child and closes its window when the parent dies", async (left, startLeft) => {
@@ -661,6 +682,84 @@ processTest("a watched run ends its child and closes its window when the parent 
     } finally {
       // The stand-in parent holds this process open for 60 s, so it dies
       // first: a `stopRun` that throws must not skip it.
+      parent.kill("SIGKILL");
+      await stopRun(script, left());
+    }
+  });
+});
+
+processTest("a run that ends by itself keeps its window when the parent dies", async (left, startLeft) => {
+  await withTempDir(async (dir) => {
+    const kitten = await fakeKitten(dir);
+    const kittenLog = path.join(dir, "kitten.log");
+    const exitPath = path.join(dir, "exit.code");
+    const childPidFile = path.join(dir, "child.pid");
+    const endMark = path.join(dir, "end");
+    const scriptPath = await watchedScript(dir, {
+      // The child ends by itself, on this file's word, and not because of any
+      // signal: its own status is 0 and nothing else writes it. The parent dies
+      // first, and the child's own end lands during the settle that #1039 is
+      // about, so the window it leaves must stay.
+      child: `printf '%s' $$ > ${shellQuote(childPidFile)}; while command [ ! -f ${shellQuote(endMark)} ]; do command sleep 0.05; done; exit 0`,
+      kitten,
+      exitPath,
+    });
+
+    const parent = standInParent();
+    const script = spawn("/bin/sh", [scriptPath, ...parentArgs(parent, startLeft())], {
+      detached: true,
+      stdio: "ignore",
+      env: { ...process.env, KITTY_WINDOW_ID: "42" },
+    });
+    try {
+      const childPid = await readPid(childPidFile, script, startLeft());
+      assert.equal(alive(childPid), true, "the child is alive at the parent's death");
+      await killParent(parent);
+      // The watch has seen the parent gone by now (one poll), and its settle is
+      // still running (two seconds), so the run's own end lands inside it.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.equal(alive(childPid), true, "the child still runs, so nothing but its own end can finish it");
+      await fs.promises.writeFile(endMark, "");
+      await waitFor("the child to end", () => !alive(childPid), left());
+      // The script writes the exit code and stops the watcher as soon as its
+      // `wait` returns; the whole group is gone when the watch is done with it.
+      await waitFor("the watch to end", () => groupEnded(script), left());
+      assert.equal((await readOr(exitPath, "")).trim(), "0", "the run's own status is the one recorded");
+      assert.equal(/close-window/.test(await readOr(kittenLog, "")), false, "a run that ended by itself keeps its window");
+    } finally {
+      parent.kill("SIGKILL");
+      await stopRun(script, left());
+    }
+  });
+});
+
+processTest("an orphaned run whose child exits cleanly on TERM still loses its window", async (left, startLeft) => {
+  await withTempDir(async (dir) => {
+    const kitten = await fakeKitten(dir);
+    const childPidFile = path.join(dir, "child.pid");
+    const scriptPath = await watchedScript(dir, {
+      // The real child is an interactive pi, whose SIGTERM handler ends the
+      // process with its own status 0. That status says nothing about who ended
+      // the run, so it must not keep the window: this run was live when its
+      // parent died, and the watch removes it.
+      child: `printf '%s' $$ > ${shellQuote(childPidFile)}; trap 'exit 0' TERM; while :; do command sleep 0.05; done`,
+      kitten,
+      exitPath: path.join(dir, "exit.code"),
+    });
+
+    const parent = standInParent();
+    const script = spawn("/bin/sh", [scriptPath, ...parentArgs(parent, startLeft())], {
+      detached: true,
+      stdio: "ignore",
+      env: { ...process.env, KITTY_WINDOW_ID: "42" },
+    });
+    try {
+      const childPid = await readPid(childPidFile, script, startLeft());
+      await killParent(parent);
+      await waitFor("the child to end", () => !alive(childPid), left());
+      await waitFor("the window to close", async () => /close-window/.test(await readOr(path.join(dir, "kitten.log"), "")), left());
+      assert.equal((await readOr(path.join(dir, "exit.code"), "")).trim(), "0", "the child's own status is 0, as the real one's is");
+    } finally {
       parent.kill("SIGKILL");
       await stopRun(script, left());
     }

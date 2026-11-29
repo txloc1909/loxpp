@@ -21,6 +21,21 @@ export const WATCH_POLL_S = 1;
 export const WATCH_GRACE_S = 2;
 
 /**
+ * How long a watched run's end may still land after the parent's death and
+ * count as the run's own end, in seconds.
+ *
+ * The two events can arrive in the same instant: the parent's death and the
+ * run's own end. The watcher's last look at the child can then be a whole poll
+ * old, so it would signal a run that had already finished, and the close call
+ * would take the window that run left. A settle before the signal gives the
+ * run's own end time to land, and one more look at the child then reads it. The
+ * race is about one process-state read wide (about 1 ms, measured in the #1014
+ * review); two seconds is a thousand times that, and it delays the end of a run
+ * that is truly orphaned by only that much.
+ */
+export const WATCH_SETTLE_S = 2;
+
+/**
  * A test asserts that each of the three builders writes this marker. A separate
  * test names every module that starts a process, so a new module with its own
  * `spawn` fails until it is listed. The three builders are named by hand: a
@@ -188,6 +203,10 @@ export interface WatchOptions {
    * A watched run closes its own window: kitty holds it after the child exits,
    * and the parent that would close it is gone. The window id comes from
    * KITTY_WINDOW_ID, which kitty sets in the window the script runs in.
+   *
+   * The only option that also asks for `WATCH_SETTLE_S`: a run that ended by
+   * itself keeps a window a person may still be reading, so it must not be
+   * signalled as an orphan (#1039).
    */
   closeWindow?: { kitten: string; socket: string };
   /**
@@ -228,8 +247,24 @@ export function watchdogLines(opts: WatchOptions = {}): string[] {
     ? [
         // The window holds the rest of the run: kitty kills what lives in the
         // window it closes. kitty's match flag separates the field from the
-        // value with a colon, as `closeWindowArgv` does.
+        // value with a colon, as `closeWindowArgv` does. The close is unguarded
+        // on purpose: the settle below has already told a run that ended by
+        // itself from a run this watch ended.
         `  command ${shellQuote(opts.closeWindow.kitten)} @ --to=${shellQuote(opts.closeWindow.socket)} close-window --match=id:"\${KITTY_WINDOW_ID:-}" >/dev/null 2>&1`,
+      ]
+    : [];
+  // A run that was already ending when the parent died keeps its window, so it
+  // is not signalled at all. Only a watched run has a window to lose, so only
+  // it pays the settle.
+  const settle = opts.closeWindow
+    ? [
+        "  # A run that was already ending when the parent died keeps its window:",
+        "  # the look above can be a whole poll old, so the child's own end may",
+        "  # land after the parent's. The settle gives it time to land, and the",
+        "  # look below reads it. A run still alive here is the stray this watch",
+        "  # removes.",
+        `  command sleep ${WATCH_SETTLE_S}`,
+        '  pid_gone "$child" && exit 0',
       ]
     : [];
   return [
@@ -244,8 +279,11 @@ export function watchdogLines(opts: WatchOptions = {}): string[] {
     "  done",
     '  pid_gone "$child" && exit 0',
     // The TERM below may reach this subshell when it signals a group, so it
-    // must survive that signal to close the window and to send the KILL.
+    // must survive that signal to close the window and to send the KILL. It is
+    // set before the settle, so the decision the settle makes is the one that
+    // stands: the script's own stop signal cannot cut a held window short.
     "  trap '' TERM",
+    ...settle,
     signals("TERM"),
     ...(opts.afterSignal ?? []).map((line) => `  ${line}`),
     `  command sleep ${grace}`,
@@ -258,9 +296,14 @@ export function watchdogLines(opts: WatchOptions = {}): string[] {
 }
 
 /**
- * The exit paths of a run share one order: the child is signalled, the window
- * (if any) is closed, and the KILL follows the grace. `watcher` is stopped
- * before the script exits, so no stale watcher closes a held window later.
+ * The exit paths of a run share one order: the child is signalled, the KILL
+ * follows the grace, and the window (if any) is closed last.
+ *
+ * The stop signal ends a watcher that is still polling. A watcher past its
+ * break decides for itself, because it is the one that knows whether the run
+ * ended by itself: it settles, looks at the child, and then either leaves the
+ * window alone or ends the run and closes it. That decision is why a held
+ * window cannot be cut short by this signal after a run's own end (#1039).
  */
 export function stopWatcherLines(): string[] {
   return ['command kill "$watcher" 2>/dev/null'];
