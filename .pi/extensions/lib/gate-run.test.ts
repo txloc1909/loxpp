@@ -260,6 +260,12 @@ function wrapper(b: Box, parentPid: number): ChildProcess {
  * A pid that the kernel handed to a stranger looks like this to the watch: it
  * answers `kill -0`, and its state is a live process's state, so only the
  * start-time comparison can read the parent as gone.
+ *
+ * The stranger's answer waits for the gate's container. The watch polls as soon
+ * as it starts, so an answer that the first poll takes ends the run before the
+ * client has logged its start, and the caller's log assertions then fail at
+ * random under load. With the marker, the client is up before the watch can
+ * read the parent as gone.
  */
 async function otherStartPs(b: Box, parentPid: number): Promise<void> {
   const other = "Mon Jan  1 00:00:00 2001";
@@ -270,7 +276,8 @@ async function otherStartPs(b: Box, parentPid: number): Promise<void> {
     [
       "#!/bin/sh",
       'case "$*" in',
-      `  *"-o lstart= -p ${parentPid}"*) command printf '%s\\n' ${shellQuote(other)}; exit 0 ;;`,
+      `  *"-o lstart= -p ${parentPid}"*)`,
+      `    if command [ -e ${shellQuote(b.marker)} ]; then command printf '%s\\n' ${shellQuote(other)}; exit 0; fi ;;`,
       "esac",
       'exec /bin/ps "$@"',
       "",
@@ -428,11 +435,14 @@ test("a parent pid that another process holds does not keep the gate alive", { t
       // test, so nothing but the start-time comparison can read it as a dead
       // parent. A wrapper without that comparison polls for as long as it lives.
       await waitFor("the wrapper to end", () => !alive(proc.pid!));
-      // The removal is held by the call log, not by the marker file: the watch
-      // reads the parent as gone at its first check, so the container can be
-      // created and removed between two polls of a marker that lives a few
-      // milliseconds. A wait on that marker fails at random when the code is
-      // right.
+      // The watch's `podman rm` is a child of the watcher, and the wrapper does
+      // not wait for it: when the wrapper ends, that removal can still be in
+      // flight. The fake writes its log line before it removes the marker, so a
+      // marker that is gone carries the removal in the log too.
+      await waitFor("the container to be removed", () => !fs.existsSync(b.marker));
+      // The gate could not read the parent as gone before the container
+      // existed, so a `run` line is what the client wrote while it was up, and
+      // it names the container this run removed.
       const log = await calls(b);
       const runAt = log.findIndex((line) => line.startsWith("run"));
       assert.ok(runAt >= 0, `the gate started a container, got: ${log.join(" | ")}`);
