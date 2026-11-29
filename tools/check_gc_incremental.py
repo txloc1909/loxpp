@@ -37,8 +37,9 @@ Four parts:
      limit of the start pause); LOXPP_CHECK_UNITS_PER_TASK is for the test of
      this check only.
 
-Each run with a GC trace must end with exit 0 and write a whole trace. The
-script deletes the trace when it has read it.
+Each run with a GC trace must end with exit 0 and write a trace that ends
+with a newline and that gc_report.py parses. The script deletes the trace
+when it has read it.
 
 Exit status: 0 pass, 1 fail, 2 usage error or a binary that cannot run.
 """
@@ -96,12 +97,20 @@ def run(binary, prog, env_extra, cwd, timeout=TIMEOUT_S):
         refuse_unrunnable(binary, exc)
 
 
-def require_whole_trace(path):
-    """Fails if there is no trace at path, or if it stops in a line.
+WRITE_HINT = ("A write of the trace can have failed. If the disk or the user "
+              "quota is full, set TMPDIR to a directory with more space")
 
-    The VM ignores the result of a write of the trace, so it can exit 0 when
-    the disk or the quota is full. Each record ends with a newline, so a trace
-    that ends in a different way is cut.
+
+def read_trace(path):
+    """The records of the trace at path, from gc_report.parse_records.
+
+    Fails if there is no trace, if it does not end with a newline, or if it
+    does not parse. The VM ignores the result of a write of the trace, so it
+    can exit 0 with a damaged trace when the disk or the quota is full. Each
+    record ends with a newline, so a trace that ends in a different way is
+    cut. A trace can pass here with records that are missing: a write that
+    stops at the end of a line, or a failed write before a good one, can
+    leave no line that is damaged. Only the VM can see such a failure.
     """
     try:
         with open(path, "rb") as f:
@@ -112,27 +121,31 @@ def require_whole_trace(path):
         fail(f"no trace file {path}")
     if last != b"\n":
         fail(f"the trace {path} is cut: it stops at {size} bytes, not at the "
-             "end of a line. A write of the trace failed. If the disk or the "
-             "user quota is full, set TMPDIR to a directory with more space")
+             f"end of a line. {WRITE_HINT}")
+    try:
+        return gc_report.parse_records(path)
+    except ValueError as exc:
+        fail(f"the trace does not parse: {exc}. {WRITE_HINT}")
 
 
 @contextlib.contextmanager
 def traced_run(binary, prog, env_extra, trace, cwd):
-    """Runs prog with a GC trace at `trace`, and gives the result of the run.
+    """Runs prog with a GC trace at `trace`. Gives the result of the run and
+    the records of the trace.
 
-    Fails if the run does not end with exit 0, or if the trace is not whole,
-    before the caller reads the trace. At the end of the block, deletes the
-    trace and the traces of the workers. A probe can write more than 100 MB,
-    and the work directory can have a quota.
+    Fails if the run does not end with exit 0, or if read_trace fails, before
+    the caller reads the trace. At the end of the block, deletes the trace and
+    the traces of the workers. A probe can write more than 100 MB, and the
+    work directory can have a quota.
     """
     r = run(binary, prog, {**env_extra, "LOXPP_GC_TRACE": trace}, cwd)
     if r.returncode != 0:
         fail(f"{os.path.basename(prog)} {env_extra} with a trace: exit "
              f"{r.returncode}, stdout {r.stdout[:200]!r}, "
              f"stderr {r.stderr[:300]!r}")
-    require_whole_trace(trace)
+    records = read_trace(trace)
     try:
-        yield r
+        yield r, records
     finally:
         for path in [trace, *glob.glob(glob.escape(trace) + ".w*")]:
             os.remove(path)
@@ -190,9 +203,8 @@ def check_programs(binary, work):
         trace = os.path.join(work, name + ".trace")
         env = {"LOXPP_GC": "incremental", "LOXPP_STRESS_GC": "1",
                "LOXPP_GC_VERIFY": "1"}
-        with traced_run(binary, prog, env, trace, work):
-            t = gc_report.parse_records(trace)
-        done = [c for c in t["cycles"] if c["cause"] == "stress"]
+        with traced_run(binary, prog, env, trace, work) as (_, t):
+            done = [c for c in t["cycles"] if c["cause"] == "stress"]
         if len(done) < 5:
             fail(f"{name}: {len(done)} cycles in the stress run, at least 5 "
                  "needed")
@@ -221,11 +233,10 @@ def check_trace(binary, work):
         f.write(TRACE_PROGRAM)
     trace = os.path.join(work, "real.trace")
     with traced_run(binary, prog, {"LOXPP_GC": "incremental"}, trace,
-                    work) as r:
+                    work) as (r, t):
         if r.stdout.strip() != "150000":
             fail(f"the trace program gave stdout {r.stdout!r}, "
                  f"stderr {r.stderr[:200]!r}")
-        t = gc_report.parse_records(trace)
         s = gc_report.summarise(trace, [1, 10])
     cycles, steps = t["cycles"], t["steps"]
     if t["gcs"]:
@@ -494,17 +505,16 @@ def check_dead_heap(binary, work):
     for attempt in range(DEAD_HEAP_ATTEMPTS):
         trace = os.path.join(work, f"dead_heap.{attempt}.trace")
         with traced_run(binary, prog, {"LOXPP_GC": "incremental"}, trace,
-                        work) as r:
+                        work) as (r, _):
             if r.stdout != ref.stdout:
                 fail(f"dead_heap.lox: stdout {r.stdout[:200]!r} (reference "
                      f"{ref.stdout[:200]!r}), stderr {r.stderr[:200]!r}")
             if not os.path.exists(trace + ".w1"):
                 fail("dead_heap.lox: the worker wrote no trace")
-            require_whole_trace(trace + ".w1")
+            worker = read_trace(trace + ".w1")
             # The probe has a dead heap only when the worker ran its exit
             # collection.
-            if not any(c["cause"] == "exit"
-                       for c in trace_fields(trace + ".w1", "cycle")):
+            if not any(c["cause"] == "exit" for c in worker["cycles"]):
                 fail("dead_heap.lox: the worker ran no exit collection")
             cycles = [c for c in trace_fields(trace, "cycle")
                       if c["cause"] != "exit"]
