@@ -1,0 +1,49 @@
+// -0 and 0 are equal Numbers, so they are one map key (spec/03-types.md, Map:
+// keys are looked up by value equality). Two __hash__ results of -0 and 0 are
+// the same hash, so two Instance keys whose __eq__ is true and whose __hash__
+// returns them are one key too (spec/04-semantics.md, Operator Overloading).
+// Each lookup spells the zero the other way, and `z` is a -0 that the program
+// computes, so no lookup can pass by the bits of a constant. The output does
+// not print a Map, because the order of its entries is not defined.
+
+var m = {};
+m[0] = "pos";
+print m[-0];
+print -0 in m;
+print m.has(-0);
+m[-0] = "neg";
+print len(m);
+print m[0];
+var z = 0 * -1;
+print m[z];
+m.del(z);
+print len(m);
+var lit = {-0: "lit"};
+print lit[0];
+
+class K {
+    init(h) { this.h = h; }
+    __hash__() { return this.h; }
+    __eq__(other) { return true; }
+}
+var n = {};
+n[K(0)] = "a";
+n[K(-0)] = "b";
+print len(n);
+print n[K(0)];
+print n[K(z)];
+print K(-0) in n;
+
+// STATUS: ok
+// CHECK: pos
+// CHECK: true
+// CHECK: true
+// CHECK: 1
+// CHECK: neg
+// CHECK: neg
+// CHECK: 0
+// CHECK: lit
+// CHECK: 1
+// CHECK: b
+// CHECK: b
+// CHECK: true
