@@ -53,8 +53,14 @@ function ciSteps(job: string): CiStep[] {
       const [first, ...rest] = chunk.split("\n");
       const name = /^name: (.*)$/.exec(first) ?? /^uses: (.*)$/.exec(first);
       assert.ok(name, `a step line is neither "name:" nor "uses:": ${first}`);
-      const runAt = rest.findIndex((line) => /^ {8}run: [|>]/.test(line));
+      // Both forms of `run:` count as running something: a block scalar
+      // (`run: |`) carries its body on the lines below, and an inline value is
+      // the whole command. A step before the image build is only a step that
+      // runs nothing when it has no `run:` key at all (#881).
+      const runAt = rest.findIndex((line) => /^ {8}run: /.test(line));
       if (runAt === -1) return { name: name[1].trim(), run: undefined };
+      const inline = rest[runAt].replace(/^ {8}run: /, "").trim();
+      if (inline !== "" && !/^[|>]/.test(inline)) return { name: name[1].trim(), run: inline };
       const body: string[] = [];
       for (const line of rest.slice(runAt + 1)) {
         // A block body is indented past its `run:` key at 8 spaces; the first
