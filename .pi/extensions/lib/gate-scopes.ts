@@ -154,6 +154,10 @@ export const QBE_GATE_STEPS: readonly QbeGateStep[] = [
     script: `tools/check_qbe_s6_errors.sh`,
   },
   {
+    name: "Check the fault table - QBE",
+    script: `python3 tools/check_fault_table.py --consumers qbe`,
+  },
+  {
     name: "Check QBE probes (S7)",
     script: `tools/check_qbe_probes.sh`,
   },
