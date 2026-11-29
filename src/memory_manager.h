@@ -314,6 +314,19 @@ class MemoryManager : public VmAllocBase {
         }
     }
 
+    // The sweep removes dead Strings from the intern table and must not
+    // allocate there, so a program that makes no new String would keep the
+    // buckets of every String that died. makeString shrinks a sparse table
+    // first. A lookup that finds its String has never collected, and a caller
+    // may hold an object that is not rooted across one, so the allocation of
+    // the shrink does not poll.
+    void shrinkInternTableIfSparse() {
+        if (m_strings.sparse()) [[unlikely]] {
+            shrinkInternTable();
+        }
+    }
+    void shrinkInternTable();
+
     // Declared first: every container of the heap frees its buffer into it,
     // so it must be destroyed last.
     SizeClassHeap m_store;

@@ -47,6 +47,9 @@ class Table {
 
     // See CoreHashMap::ensureRoom.
     void ensureRoom() { m_map.ensureRoom(); }
+    // See CoreHashMap::sparse and CoreHashMap::shrinkIfSparse.
+    [[nodiscard]] bool sparse() const { return m_map.sparse(); }
+    void shrinkIfSparse() { m_map.shrinkIfSparse(); }
 
     bool set(ObjString* key, Value value);
     bool get(ObjString* key, Value& out) const;

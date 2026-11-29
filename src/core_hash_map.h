@@ -60,8 +60,10 @@ class CoreHashMap {
         }
     }
 
+    // The load limit: 3/4 of the buckets (cap is a power of two, so this is
+    // exact), in integers because a lookup of the intern table tests it.
     static std::int64_t limitOf(int cap) {
-        return static_cast<std::int64_t>(cap * MAX_LOAD);
+        return static_cast<std::int64_t>(cap) - cap / 4;
     }
 
     // The smallest power of two, at least kMinCapacity, whose load limit
@@ -77,15 +79,6 @@ class CoreHashMap {
 
     [[nodiscard]] bool full() const {
         return static_cast<std::int64_t>(m_count) + m_dead + 1 > limitOf(m_cap);
-    }
-
-    // Fewer live entries than 1/8 of the load limit. A rehash leaves more
-    // than 1/4 of it (capacityFor is the smallest fit), so a shrink comes
-    // only after removals of about 1/8 of the limit: the cost of a rehash is
-    // spread over the operations that caused it.
-    [[nodiscard]] bool sparse() const {
-        return m_cap > kMinCapacity &&
-               8 * static_cast<std::int64_t>(m_count) < limitOf(m_cap);
     }
 
     // Moves the live entries into a new buffer of newCap buckets. The
@@ -125,8 +118,6 @@ class CoreHashMap {
     }
 
   public:
-    static constexpr double MAX_LOAD = 0.75;
-
     explicit CoreHashMap(Alloc alloc) : m_alloc(std::move(alloc)) {}
     ~CoreHashMap() { release(); }
     CoreHashMap(const CoreHashMap&) = delete;
@@ -181,11 +172,20 @@ class CoreHashMap {
         }
     }
 
+    // Fewer live entries than 1/8 of the load limit. A rehash leaves more
+    // than 1/4 of it (capacityFor is the smallest fit), so a shrink comes
+    // only after removals of about 1/8 of the limit: the cost of a rehash is
+    // spread over the operations that caused it.
+    [[nodiscard]] bool sparse() const {
+        return m_cap > kMinCapacity &&
+               8 * static_cast<std::int64_t>(m_count) < limitOf(m_cap);
+    }
+
     // Shrinks a table that removals left sparse. It allocates, so it can
     // collect: a caller calls it after the removal and its barrier, with the
     // owner rooted. remove() itself never allocates, because the collector
     // removes Strings from the intern table inside the sweep; that table
-    // shrinks at its next insert.
+    // shrinks at its next lookup (MemoryManager::shrinkInternTable).
     void shrinkIfSparse() {
         if (sparse()) {
             rehash(capacityFor(m_count));

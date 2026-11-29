@@ -100,7 +100,31 @@ void MemoryManager::release(Obj* obj, std::size_t size) {
     m_store.freeObject(obj);
 }
 
+void MemoryManager::shrinkInternTable() {
+    // No poll while the shrink allocates: the two triggers of shouldPoll()
+    // are off, and they come back even when the allocation throws. No
+    // collector code runs inside, so nothing else changes them.
+    struct NoPoll {
+        PollState& poll;
+        std::size_t pollAt;
+        bool stress;
+        explicit NoPoll(PollState& p)
+            : poll(p), pollAt(p.pollAt), stress(p.stress) {
+            p.pollAt = ~std::size_t{0};
+            p.stress = false;
+        }
+        NoPoll(const NoPoll&) = delete;
+        NoPoll& operator=(const NoPoll&) = delete;
+        ~NoPoll() {
+            poll.pollAt = pollAt;
+            poll.stress = stress;
+        }
+    } noPoll{m_poll};
+    m_strings.shrinkIfSparse();
+}
+
 ObjString* MemoryManager::makeString(std::string_view sv) {
+    shrinkInternTableIfSparse();
     uint32_t hash = hashString(sv);
     auto* interned =
         m_strings.findString(sv.data(), static_cast<int>(sv.size()), hash);
@@ -123,6 +147,7 @@ ObjString* MemoryManager::makeString(std::string&& sv) {
 }
 
 ObjString* MemoryManager::makeString(LoxString&& sv) {
+    shrinkInternTableIfSparse();
     uint32_t hash = hashString(sv);
     auto* interned =
         m_strings.findString(sv.data(), static_cast<int>(sv.size()), hash);
