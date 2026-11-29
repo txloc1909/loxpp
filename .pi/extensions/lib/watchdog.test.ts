@@ -232,6 +232,28 @@ function differingZone(pid: number, psLeft: () => number): string | undefined {
 }
 
 /**
+ * The zone the watch test starts its run in, chosen once when this module
+ * loads, and the reason to skip that test when this host's zone database
+ * offers none.
+ *
+ * The choice is made here, not inside the test: a body that returned early on
+ * an undefined zone reported a pass with no assertion run, which is a check
+ * that cannot fail. `node --test` prints a `skip` reason instead, so a host
+ * that cannot run the test says so.
+ *
+ * This process's own start time stands for the parent's, because the zone
+ * decides the answer and not the pid: every zone `differingZone` tries has an
+ * offset that differs from UTC at any moment of the year. The reads draw on the
+ * host allowance rather than on a test's budget, because they run before any
+ * test starts, and a `ps` that gives no answer still names itself.
+ */
+const DIFFERING_ZONE = differingZone(process.pid, () => CHILD_START_TIMEOUT_MS);
+const NO_DIFFERING_ZONE: false | string =
+  DIFFERING_ZONE === undefined
+    ? "no zone in this host's zone database prints a start time that differs from UTC"
+    : false;
+
+/**
  * Run `read` with a `ps` on `PATH` that sleeps `SLOW_PS_S` before each of its
  * first `slowCalls` answers, so a read whose limit is shorter than that delay
  * gives no answer. `PATH` is restored when `read` returns, so the run a test
@@ -782,21 +804,18 @@ processTest("a parent token read in another time zone still names the same proce
     // kitty forwards a short list of environment keys, so a `TZ` that reaches
     // pi need not reach the window's script. `ps -o lstart=` answers in local
     // time, so both sides of the comparison set TZ=UTC; without that, a zone
-    // difference reads a live parent as dead. A host whose zone database cannot
-    // print a different answer cannot show the difference, and this test would
-    // prove nothing.
-    const zone = await withSlowPs(dir, "slow-zone", () => differingZone(parent.pid!, startLeft), 2);
-    if (zone === undefined) return;
-
+    // difference reads a live parent as dead. `DIFFERING_ZONE` is the zone that
+    // difference shows up in, and `NO_DIFFERING_ZONE` names a host without one
+    // instead of letting this body pass without an assertion.
     const script = spawn("/bin/sh", [scriptPath, String(parent.pid), start], {
       detached: true,
       stdio: "ignore",
-      env: { ...process.env, TZ: zone, KITTY_WINDOW_ID: "42" },
+      env: { ...process.env, TZ: DIFFERING_ZONE, KITTY_WINDOW_ID: "42" },
     });
     try {
       const childPid = await readPid(childPidFile, script, startLeft());
       await new Promise((resolve) => setTimeout(resolve, 300));
-      assert.equal(alive(childPid), true, `the run outlives its parent in ${zone}`);
+      assert.equal(alive(childPid), true, `the run outlives its parent in ${DIFFERING_ZONE}`);
       await killParent(parent);
       await waitFor("the child to end", () => !alive(childPid), left());
     } finally {
@@ -804,7 +823,7 @@ processTest("a parent token read in another time zone still names the same proce
       await stopRun(script, left());
     }
   });
-});
+}, NO_DIFFERING_ZONE);
 
 processTest("a ps that is slow to start still gives the parent's start time", async (left, startLeft) => {
   await withTempDir(async (dir) => {
