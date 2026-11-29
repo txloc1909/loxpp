@@ -27,7 +27,7 @@ import { fileURLToPath } from "node:url";
 import { buildRunScript, closeWindowArgv } from "../subagent/kitty.ts";
 import { buildPrintScript } from "../subagent/print.ts";
 import { buildGateScript, gateRunArgv } from "./gate-run.ts";
-import { startTimeOf } from "./parent-identity.ts";
+import { START_TIMEOUT_MS, startTimeOf } from "./parent-identity.ts";
 import { PS_PROBE, shellQuote, WATCHDOG_MARKER } from "./watchdog.ts";
 
 /** Fast enough for a test, and still several real poll cycles. */
@@ -65,6 +65,13 @@ const SLOW_PS_S = 3;
  */
 const PS_READ_PROBE_MS = 500;
 /**
+ * How long a `ps` stand-in that never answers keeps its caller. It waits far
+ * longer than the limit `startTimeOf` gives its own call, so the read lasts
+ * that limit and not this wait: the elapsed time is what says which one ended
+ * it.
+ */
+const HANG_PS_S = 30;
+/**
  * A limit short enough to probe the end of a wait, in the test that forces that
  * end: the run it passes starts no child, so the file can never arrive.
  */
@@ -84,7 +91,10 @@ const STATE_PROBE_PS_S = 0.3;
  * Every wait, and every `ps` read, draws on this budget, so their sum cannot
  * exceed it. A read of a process state takes what is left of the wait it feeds,
  * so it can never outlast that wait. A read of the parent's start time takes the
- * start allowance, the same allowance a run's start draws on.
+ * start allowance, the same allowance a run's start draws on. One read keeps the
+ * default limit of `startTimeOf` on purpose: `a ps that never answers is cut off
+ * at the default limit` measures that limit, so its 2 s is the value under test
+ * and not a slot the budget can shrink.
  */
 const WAIT_BUDGET_MS = 90_000;
 
@@ -893,6 +903,35 @@ processTest("a ps that gives no answer names the read that gave it", async () =>
       ),
       "the read that outlasts its limit names itself, with what ps reported",
     );
+  });
+});
+
+processTest("a ps that never answers is cut off at the default limit", async () => {
+  await withTempDir(async (dir) => {
+    // `parentStartTime` names no limit, and this read runs while a run is about
+    // to start, so `START_TIMEOUT_MS` is what a `ps` that hangs may cost that
+    // launch. This stand-in never answers, and without the option the read waits
+    // out its whole sleep, which the elapsed bound below catches.
+    const bin = path.join(dir, "bin");
+    await fs.promises.mkdir(bin);
+    await fs.promises.writeFile(path.join(bin, "ps"), ["#!/bin/sh", `exec sleep ${HANG_PS_S}`, ""].join("\n"), {
+      mode: 0o700,
+    });
+
+    const before = process.env.PATH;
+    process.env.PATH = `${bin}:${before}`;
+    try {
+      const began = Date.now();
+      assert.equal(startTimeOf(process.pid), "", "a ps that never answers gives no token");
+      const took = Date.now() - began;
+      assert.ok(took >= START_TIMEOUT_MS / 2, `the read waited ${took} ms, so the limit that bounds it is what ended it`);
+      assert.ok(
+        took < (HANG_PS_S * 1000) / 2,
+        `the read gave no answer after ${took} ms, and the stand-in waits ${HANG_PS_S} s`,
+      );
+    } finally {
+      process.env.PATH = before;
+    }
   });
 });
 
