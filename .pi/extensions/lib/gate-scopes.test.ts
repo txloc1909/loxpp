@@ -5,8 +5,12 @@
  * The `qbe` scope exists so a QBE node's checkpoint is one gate run instead
  * of a hand-copied list of CI steps. A copy drifts: a step CI gains is missing
  * from the copy, and the gap shows only after the merge. The first two tests
- * compare the scope's steps against CI's own `QBE toolchain` job, so the two
- * cannot disagree without failing here.
+ * compare the scope against CI's own `QBE toolchain` job, so the two cannot
+ * disagree without failing here. The comparison is command for command, not
+ * script names: a step whose script is right but whose argument changed is a
+ * drift that passes the gate and fails CI after the merge (#880). Every step
+ * of the job that runs something is compared, wherever it sits in the job
+ * (#881).
  */
 
 import assert from "node:assert/strict";
@@ -14,12 +18,13 @@ import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import test from "node:test";
 
-import { GATE_IMAGES, QBE_GATE_STEPS, gatePlan } from "./gate-scopes.ts";
+import { GATE_IMAGES, QBE_GATE_STEPS, gatePlan, qbeStepText } from "./gate-scopes.ts";
 
 const CI_PATH = path.join(import.meta.dirname, "../../../.github/workflows/ci.yml");
 const CI = readFileSync(CI_PATH, "utf8");
 
 interface CiStep {
+  /** The step's `name:`, or its `uses:` when the step has no name. */
   name: string;
   /** The body of the step's `run: |` block; undefined when the step has none. */
   run: string | undefined;
@@ -34,15 +39,21 @@ function qbeJob(): string {
   return lines.slice(start, end === -1 ? undefined : end).join("\n");
 }
 
-/** The job's named steps, in order, with the body of each `run:` block. */
+/**
+ * The job's steps in order, each with the body of its `run: |` block. A step
+ * that only uses an action keeps its `uses:` as its name, so a check step the
+ * job gains is visible wherever it sits, including before the image build.
+ */
 function ciSteps(job: string): CiStep[] {
   return job
-    .split(/^ {6}- name: /m)
+    .split(/^ {6}- /m)
     .slice(1)
     .map((chunk) => {
-      const [name, ...rest] = chunk.split("\n");
+      const [first, ...rest] = chunk.split("\n");
+      const name = /^name: (.*)$/.exec(first) ?? /^uses: (.*)$/.exec(first);
+      assert.ok(name, `a step line is neither "name:" nor "uses:": ${first}`);
       const runAt = rest.findIndex((line) => /^ {8}run: [|>]/.test(line));
-      if (runAt === -1) return { name: name.trim(), run: undefined };
+      if (runAt === -1) return { name: name[1].trim(), run: undefined };
       const body: string[] = [];
       for (const line of rest.slice(runAt + 1)) {
         // A block body is indented past its `run:` key at 8 spaces; the first
@@ -51,29 +62,66 @@ function ciSteps(job: string): CiStep[] {
         if (line.trim() !== "" && !/^ {9,}/.test(line)) break;
         body.push(line.trim());
       }
-      return { name: name.trim(), run: body.join(" ") };
+      return { name: name[1].trim(), run: body.join("\n") };
     });
 }
 
 /**
- * Every `tools/` path a shell text names, deduplicated in order. The check
- * scripts are what the steps actually run, and the arguments a step passes
- * (a runner, or an expected-failure file) are part of that. A single list per
- * step also catches a step whose script gained a `--xfail` file. It cannot
- * catch inline shell that names no `tools/` path: the standalone-binary step
- * is inline, so its own presence is checked by name instead.
+ * The container run of a step: the `-e K=V` values it sets, and the script it
+ * passes to `bash -c`. The script is the last thing in the step's run block,
+ * so its closing quote ends the block.
  */
-function toolsPaths(text: string | undefined): string[] {
-  if (text === undefined) return [];
-  return [...new Set(text.match(/tools\/[A-Za-z0-9_][A-Za-z0-9_./-]*/g) ?? [])];
+function containerRun(run: string): { env: Record<string, string>; script: string } {
+  const env: Record<string, string> = {};
+  for (const match of run.matchAll(/(?:^|\s)-e\s+([A-Za-z_][A-Za-z0-9_]*)=(\S+)/g)) {
+    env[match[1]] = match[2];
+  }
+  const at = run.indexOf("bash -c ");
+  assert.notEqual(at, -1, `a step's run block has no bash -c script:\n${run}`);
+  const quoted = run.slice(at + "bash -c ".length).trim();
+  const quote = quoted[0];
+  assert.ok(quote === '"' || quote === "'", `a bash -c script starts with ${quote}, not a quote`);
+  assert.equal(quoted.at(-1), quote, "a bash -c script closes its own quote");
+  const inner = quoted.slice(1, -1);
+  // CI escapes a double-quoted script for the shell, so `\$(nproc)` reaches
+  // the container as `$(nproc)`. A single-quoted script carries no escapes.
+  return { env, script: quote === '"' ? inner.replace(/\\\$/g, "$") : inner };
 }
 
-test("the qbe scope runs CI's QBE toolchain steps, in the job's own order", () => {
+/**
+ * A step's commands, one per entry, after the normalisations the gate makes
+ * on purpose:
+ *
+ *   - the job's build prefix moves above every step, because the gate builds
+ *     once (`cmake --preset release`, `cmake --build build ... -j$(nproc)`);
+ *   - `set -e` comes from the gate's own first line;
+ *   - `&&` and a line break both separate two commands, because `set -e`
+ *     stops the run at the first failure exactly as `&&` does;
+ *   - a trailing backslash joins the next line, as the shell joins it, and
+ *     the indentation of the joined line goes with it.
+ *
+ * Everything else is compared, so an argument, a corpus path, or a flag that
+ * one side changes fails the comparison.
+ */
+function commands(script: string): string[] {
+  const lines = script
+    .replace(/ *\\\n\s*/g, " ")
+    .split(/\n|&&/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && line !== "set -e");
+  let start = 0;
+  while (start < lines.length && /^cmake --(preset release|build build)\b/.test(lines[start])) {
+    start += 1;
+  }
+  return lines.slice(start);
+}
+
+test("the qbe scope runs CI's QBE toolchain steps, command for command", () => {
   const steps = ciSteps(qbeJob());
   const imageAt = steps.findIndex((step) => step.name === "Build dev-qbe image");
   assert.notEqual(imageAt, -1, "the QBE job builds its own image step first");
-  const jobSteps = steps.slice(imageAt + 1);
 
+  const jobSteps = steps.slice(imageAt + 1);
   assert.equal(
     QBE_GATE_STEPS.length,
     jobSteps.length,
@@ -82,11 +130,14 @@ test("the qbe scope runs CI's QBE toolchain steps, in the job's own order", () =
   QBE_GATE_STEPS.forEach((gateStep, i) => {
     const ciStep = jobSteps[i];
     assert.equal(gateStep.name, ciStep.name, `step ${i} is not the CI step at that position`);
+    assert.ok(ciStep.run, `CI's "${ciStep.name}" step runs nothing`);
+    const ci = containerRun(ciStep.run);
     assert.deepEqual(
-      toolsPaths(gateStep.script),
-      toolsPaths(ciStep.run),
-      `step "${ciStep.name}" runs different tools/ paths than CI`,
+      gateStep.env ?? {},
+      ci.env,
+      `step "${ciStep.name}" sets a different environment than CI`,
     );
+    assert.deepEqual(commands(gateStep.script), commands(ci.script), `step "${ciStep.name}" runs different commands than CI`);
   });
 });
 
@@ -102,10 +153,46 @@ test("the qbe plan names the QBE image, the release preset, and every step", () 
   // step's checkpoint driver (qbe_emit_probe, qbe_emit_program) is present.
   let at = head.length;
   for (const step of QBE_GATE_STEPS) {
-    const found = plan.script.indexOf(step.script, at);
+    const text = qbeStepText(step);
+    const found = plan.script.indexOf(text, at);
     assert.notEqual(found, -1, `the qbe gate omits step "${step.name}"`);
-    at = found + step.script.length;
+    at = found + text.length;
   }
+});
+
+test("a step's environment does not leak into the step after it", () => {
+  // CI starts every step in a fresh container. The gate runs one shell, so a
+  // step's `-e` value must be unset again or the next step inherits it: the
+  // stw collector would then colour every step that follows it.
+  for (const step of QBE_GATE_STEPS) {
+    const env = Object.entries(step.env ?? {});
+    const head = env.map(([key, value]) => `export ${key}=${value}`);
+    const tail = env.map(([key]) => `unset ${key}`);
+    const lines = qbeStepText(step).split("\n");
+    assert.deepEqual(lines.slice(0, head.length), head, `step "${step.name}" does not export its environment first`);
+    assert.deepEqual(
+      tail.length === 0 ? [] : lines.slice(-tail.length),
+      tail,
+      `step "${step.name}" does not restore its environment last`,
+    );
+    assert.deepEqual(
+      lines.slice(head.length, lines.length - tail.length),
+      step.script.split("\n"),
+      `step "${step.name}" changes its own text with the environment around it`,
+    );
+  }
+
+  // The stw collector is the one step whose value another step could inherit
+  // and the check would still pass: its own step proves the runner honors
+  // LOXPP_GC=stw either way. The gate's own text must therefore clear it
+  // before the step that follows.
+  const script = gatePlan("qbe").script;
+  const stwAt = script.indexOf("export LOXPP_GC=stw");
+  const unsetAt = script.indexOf("unset LOXPP_GC");
+  const nextStepAt = script.indexOf("src=$(mktemp -d)");
+  assert.notEqual(stwAt, -1, "the qbe gate sets LOXPP_GC for the stw step");
+  assert.ok(stwAt < unsetAt, "the qbe gate clears LOXPP_GC after the stw step");
+  assert.ok(unsetAt < nextStepAt, "the step after the stw step runs without LOXPP_GC");
 });
 
 test("a release scope clears a cached debug sanitizer flag", () => {
