@@ -681,7 +681,10 @@ the default; N7 made `incremental` the default (section 10.1).
   classes of the heap (`src/seg_stack.h`). No step copies an array.
 - **Chunks.** The tracer cuts a List, a Map, an Instance, a Class, a Coroutine
   stack and a Task mailbox into parts of 64 units. A Map or a Table that
-  rehashes between two parts is traced again from bucket 0.
+  rehashes between two parts is traced again from bucket 0. The tracer finds
+  the rehash by the rehash count of the table, not by its capacity: a
+  compaction keeps the capacity, and a shrink and a growth can bring it back
+  (#1343).
 - **Pacing.** A step stops at 8192 units or 100 us. The program runs until
   the collector has 25% of the time since the cycle began. A cycle starts at
   1.5 times the live heap that the last cycle found (at least 1 MiB), where
@@ -825,7 +828,9 @@ later work:
   the change. A List removal (`eraseAt`) and a mailbox erase shade each moved
   element. Every other structure that the tracer cuts (Map, Instance, Class,
   Coroutine stack) was checked: a Map cut by bucket restarts when it
-  rehashes, and a deleted entry is a tombstone, so nothing moves.
+  rehashes, and a deleted entry is a tombstone, so nothing moves. Since
+  #1343 a removal from a Map can shrink it, which moves every entry; the
+  restart covers it, because the tracer compares the rehash count.
 - **A count that a mark reaches must be raised at the reach, not at the end of
   the mark.** See the finish pause above.
 - **A pacing that counts the objects of the cycle as live.** See Pacing.
