@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
-#include <vector>
+#include <memory>
+#include <utility>
 
 // CoreHashMap<Entry, Policy, Alloc>
 // Shared open-addressing hash map used by both Table and ObjMap.
@@ -15,8 +17,14 @@
 
 template <typename Entry, typename Policy, typename Alloc>
 class CoreHashMap {
-    using Storage = std::vector<Entry, Alloc>;
-    Storage m_buckets;
+    using Traits = std::allocator_traits<Alloc>;
+
+    // Its own buffer, not a std::vector: the size of the buffer never differs
+    // from its capacity, and each instance, class and Map holds one of these,
+    // so the spare pointer of a vector costs 8 bytes in each of them.
+    Alloc m_alloc;
+    Entry* m_buckets{nullptr};
+    int m_cap{0};
     int m_count{0};
     int m_dead{0};
 
@@ -43,41 +51,60 @@ class CoreHashMap {
         }
     }
 
+    // Doubles the buckets and drops the tombstones. The allocation can
+    // collect (VmAllocator). The old buffer stays valid while it runs, and
+    // the live entries are read after it, because the sweep removes Strings
+    // from the intern table.
     void grow() {
-        int cap = static_cast<int>(m_buckets.size());
-        int newCap = cap < 8 ? 8 : cap * 2;
-        Storage fresh(newCap, Entry{}, m_buckets.get_allocator());
+        const int newCap = m_cap < 8 ? 8 : m_cap * 2;
+        Entry* fresh =
+            Traits::allocate(m_alloc, static_cast<std::size_t>(newCap));
+        std::uninitialized_fill_n(fresh, newCap, Entry{});
         int saved = 0;
-        for (const Entry& e : m_buckets) {
+        for (int i = 0; i < m_cap; ++i) {
+            const Entry& e = m_buckets[i];
             if (Policy::isEmpty(e) || Policy::isTombstone(e)) {
                 continue;
             }
             Entry* dest = findSlotIn(
-                fresh.data(), newCap, Policy::hashOf(e),
+                fresh, newCap, Policy::hashOf(e),
                 [&](const Entry& s) { return Policy::keyMatch(s, e); });
             *dest = e;
             ++saved;
         }
+        release();
+        m_buckets = fresh;
+        m_cap = newCap;
         m_count = saved;
         m_dead = 0;
-        m_buckets = std::move(fresh);
+    }
+
+    void release() noexcept {
+        if (m_buckets != nullptr) {
+            std::destroy_n(m_buckets, m_cap);
+            Traits::deallocate(m_alloc, m_buckets,
+                               static_cast<std::size_t>(m_cap));
+        }
     }
 
   public:
     static constexpr double MAX_LOAD = 0.75;
 
-    explicit CoreHashMap(Alloc alloc) : m_buckets(std::move(alloc)) {}
+    explicit CoreHashMap(Alloc alloc) : m_alloc(std::move(alloc)) {}
+    ~CoreHashMap() { release(); }
+    CoreHashMap(const CoreHashMap&) = delete;
+    CoreHashMap& operator=(const CoreHashMap&) = delete;
 
-    [[nodiscard]] Alloc allocator() const { return m_buckets.get_allocator(); }
+    [[nodiscard]] Alloc allocator() const { return m_alloc; }
 
     // Returns a pointer to the live matching entry, or nullptr if not found.
     template <typename KeyMatch>
     [[nodiscard]] const Entry* find(uint32_t hash, KeyMatch match) const {
-        if (m_buckets.empty()) {
+        if (m_cap == 0) {
             return nullptr;
         }
-        int cap = static_cast<int>(m_buckets.size());
-        const Entry* slot = findSlotIn(m_buckets.data(), cap, hash, match);
+        const Entry* slot = findSlotIn(static_cast<const Entry*>(m_buckets),
+                                       m_cap, hash, match);
         if (Policy::isEmpty(*slot) || Policy::isTombstone(*slot)) {
             return nullptr;
         }
@@ -89,11 +116,10 @@ class CoreHashMap {
     // must not insert when the callback set its failure flag.
     template <typename KeyMatch>
     Entry* findMutable(uint32_t hash, KeyMatch match) {
-        if (m_buckets.empty()) {
+        if (m_cap == 0) {
             return nullptr;
         }
-        int cap = static_cast<int>(m_buckets.size());
-        Entry* slot = findSlotIn(m_buckets.data(), cap, hash, match);
+        Entry* slot = findSlotIn(m_buckets, m_cap, hash, match);
         if (Policy::isEmpty(*slot) || Policy::isTombstone(*slot)) {
             return nullptr;
         }
@@ -111,8 +137,7 @@ class CoreHashMap {
     // Grows now if the next set would grow. A set after this call does not
     // allocate, so no collection can start between a barrier and the store.
     void ensureRoom() {
-        int cap = static_cast<int>(m_buckets.size());
-        if (m_count + m_dead + 1 > static_cast<int>(cap * MAX_LOAD)) {
+        if (m_count + m_dead + 1 > static_cast<int>(m_cap * MAX_LOAD)) {
             grow();
         }
     }
@@ -127,13 +152,8 @@ class CoreHashMap {
     // VM map path uses this so an Instance key can dispatch user __eq__.
     template <typename KeyMatch>
     bool set(const Entry& e, KeyMatch match) {
-        int cap = static_cast<int>(m_buckets.size());
-        if (m_count + m_dead + 1 > static_cast<int>(cap * MAX_LOAD)) {
-            grow();
-            cap = static_cast<int>(m_buckets.size());
-        }
-        Entry* slot =
-            findSlotIn(m_buckets.data(), cap, Policy::hashOf(e), match);
+        ensureRoom();
+        Entry* slot = findSlotIn(m_buckets, m_cap, Policy::hashOf(e), match);
         const bool wasEmpty = Policy::isEmpty(*slot);
         const bool wasTombstone = !wasEmpty && Policy::isTombstone(*slot);
         if (wasEmpty || wasTombstone) {
@@ -149,11 +169,10 @@ class CoreHashMap {
     // Mark the entry matching hash+match as a tombstone. Returns true if found.
     template <typename KeyMatch>
     bool remove(uint32_t hash, KeyMatch match) {
-        if (m_count == 0 || m_buckets.empty()) {
+        if (m_count == 0) {
             return false;
         }
-        int cap = static_cast<int>(m_buckets.size());
-        Entry* slot = findSlotIn(m_buckets.data(), cap, hash, match);
+        Entry* slot = findSlotIn(m_buckets, m_cap, hash, match);
         if (Policy::isEmpty(*slot) || Policy::isTombstone(*slot)) {
             return false;
         }
@@ -166,7 +185,8 @@ class CoreHashMap {
     // Iterate live entries.
     template <typename F>
     void forEach(F&& fn) const {
-        for (const Entry& e : m_buckets) {
+        for (int i = 0; i < m_cap; ++i) {
+            const Entry& e = m_buckets[i];
             if (!Policy::isEmpty(e) && !Policy::isTombstone(e)) {
                 fn(e);
             }
@@ -178,8 +198,7 @@ class CoreHashMap {
     // a large map in parts keeps this index between its steps.
     template <typename F>
     int forEachRange(int from, int to, F&& fn) const {
-        int cap = static_cast<int>(m_buckets.size());
-        int end = to < cap ? to : cap;
+        int end = to < m_cap ? to : m_cap;
         for (int i = from; i < end; ++i) {
             const Entry& e = m_buckets[i];
             if (!Policy::isEmpty(e) && !Policy::isTombstone(e)) {
@@ -192,7 +211,8 @@ class CoreHashMap {
     // Mark live entries matching shouldRemove as tombstones.
     template <typename Pred>
     void removeIf(Pred shouldRemove) {
-        for (Entry& e : m_buckets) {
+        for (int i = 0; i < m_cap; ++i) {
+            Entry& e = m_buckets[i];
             if (!Policy::isEmpty(e) && !Policy::isTombstone(e) &&
                 shouldRemove(e)) {
                 Policy::makeTombstone(e);
@@ -203,8 +223,6 @@ class CoreHashMap {
     }
 
     [[nodiscard]] int count() const { return m_count; }
-    [[nodiscard]] int capacity() const {
-        return static_cast<int>(m_buckets.size());
-    }
+    [[nodiscard]] int capacity() const { return m_cap; }
     [[nodiscard]] const Entry* entryAt(int i) const { return &m_buckets[i]; }
 };
