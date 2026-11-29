@@ -108,9 +108,12 @@ def read_trace(path, stderr):
     does not parse. The VM ignores the result of a write of the trace, so it
     can exit 0 with a damaged trace when the disk or the quota is full. Each
     record ends with a newline, so a trace that ends in a different way is
-    cut. A trace can pass here with records that are missing: a write that
-    stops at the end of a line, or a failed write before a good one, can
-    leave no line that is damaged. Only the VM can see such a failure.
+    cut.
+
+    A trace that passes here can still be damaged: records can be lost, and
+    the parser can accept a damaged line. check_trace finds some of these
+    losses, because it compares the step records of each cycle with the
+    count in its cycle record. The other checks do not compare them.
 
     Use it only for a trace whose writer ends the process, or stops before
     the process ends. endProcess() flushes each stream and then calls
