@@ -18,7 +18,7 @@ The work runs one stage group at a time. Tracking issue: #1123.
 | `tests/run_stages.py` | Transcribed stage cases and `local:` cases, over raw TCP |
 | `tests/diff_redis.py` | Differential test against `redis-server` (Redis 7.0 in the dev image) |
 | `tests/mutate.py`, `tests/mutations/*.json` | Proof that the stage cases can fail: one change to `redis.lox` per mutation, and the cases it must fail |
-| `tests/check_mutate_interrupt.py` | Proof that a signal which ends `mutate.py` also ends the servers of its suites |
+| `tests/check_mutate_interrupt.py` | Proof that a signal which ends `mutate.py` also ends the servers of its suites, and leaves at most the one directory that the next run removes |
 
 ## Stage coverage
 

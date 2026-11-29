@@ -24,6 +24,19 @@ Two further cases hold the start of a suite:
   change which drops the watch of main() fails here too, and not only a change
   of the watch itself.
 
+A run also owns the directory that holds its mutants (#1337). A signal that
+reaches the cleanup of mutate.py leaves no run directory, and one that reaches
+no handler leaves one, whatever the number of mutations that were running:
+every case names a TMPDIR of its own and counts the directories of the runs in
+it. Two cases hold that directory directly:
+
+- two mutations at once, ended by a SIGKILL, leave the directory of the run
+  and the directory of each of its mutations inside it, and not one directory
+  per mutation;
+- a run removes the directory of every run that ended, which the kernel tells
+  it by releasing the lock that the run held, so a SIGKILL costs one directory
+  until the next run and not one per mutation forever.
+
 Usage:
     tests/check_mutate_interrupt.py
 
@@ -41,6 +54,10 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 MUTATE = os.path.join(HERE, "mutate.py")
 RUN_STAGES = os.path.join(HERE, "run_stages.py")
+# The names of the directories that a run leaves, so a case counts them where
+# mutate.py puts them.
+sys.path.insert(0, HERE)
+import mutate  # noqa: E402
 # A suite needs a while to start: a mutation run of a real group starts four.
 START_SECONDS = 60
 # A cleanup that still waits at this limit did not come back: the suites are
@@ -116,6 +133,22 @@ server = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)"
                           start_new_session=True)
 with open(os.environ["MUTATE_PROBE_PIDFILE"], "w") as f:
     f.write(str(server.pid))
+time.sleep(3600)
+'''
+
+# Two suites at once, as two mutations of one run start them. Each writes the
+# pid of its server to the same file, so a case can see that both run and can
+# count the directories of their mutations.
+STUB_MANY = '''#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+import time
+
+server = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)",
+                           os.environ["MUTATE_PROBE_MARKER"]])
+with open(os.environ["MUTATE_PROBE_PIDFILE"], "a") as f:
+    f.write("%d\\n" % server.pid)
 time.sleep(3600)
 '''
 
@@ -248,12 +281,43 @@ def write_script(d, name, text):
     return path
 
 
-def start_mutate(d, suite, extra, log):
-    loxpp, source, spec = write_mutation(d)
-    env = dict(os.environ, MUTATE_PROBE_TESTS=HERE, **extra)
-    return subprocess.Popen([sys.executable, "-u", MUTATE, loxpp, source, suite, spec],
-                            stdout=log, stderr=subprocess.STDOUT, env=env,
+def start_mutate(d, suite, extra, log, spec=None, jobs=None):
+    """Starts a real mutate.py whose TMPDIR is a directory of this case, so a
+    case counts the `mut-*` directories that the run and its signal leave."""
+    loxpp, source, default_spec = write_mutation(d)
+    tmp = os.path.join(d, "tmp")
+    os.makedirs(tmp, exist_ok=True)
+    env = dict(os.environ, MUTATE_PROBE_TESTS=HERE, TMPDIR=tmp, **extra)
+    argv = [sys.executable, "-u", MUTATE]
+    if jobs is not None:
+        argv += ["-j", str(jobs)]
+    argv += [loxpp, source, suite, spec or default_spec]
+    return subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, env=env,
                             start_new_session=True)
+
+
+def run_dirs(d):
+    """The directories of the runs that a case's runs left, in the TMPDIR of
+    that case."""
+    base = os.path.join(d, "tmp", mutate.BASE_NAME)
+    try:
+        return sorted(n for n in os.listdir(base) if n.startswith(mutate.RUN_PREFIX))
+    except OSError:
+        return []
+
+
+def wait_servers(pidfile, count, seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            with open(pidfile) as f:
+                pids = [int(text) for text in f.read().split()]
+        except (OSError, ValueError):
+            pids = []
+        if len(pids) >= count:
+            return pids
+        time.sleep(0.05)
+    return None
 
 
 def end_run(proc, names):
@@ -289,18 +353,18 @@ def mutation_case(sig, watch):
             try:
                 server = wait_for(pidfile, START_SECONDS)
                 if server is None:
-                    return {"server": None, "left": [], "status": None,
+                    return {"server": None, "left": [], "status": None, "dirs": [],
                             "out": open(out).read()}
                 proc.send_signal(sig)
                 status = wait_status(proc)
                 left = wait_gone([marker], server, GONE_SECONDS)
                 return {"server": server, "left": left, "status": status,
-                        "out": open(out).read()}
+                        "dirs": run_dirs(d), "out": open(out).read()}
             finally:
                 end_run(proc, [marker, suite, d])
 
 
-def check_mutation_case(sig, name, watch, status=None):
+def check_mutation_case(sig, name, watch, status=None, dirs=0):
     result = mutation_case(sig, watch)
     if result["server"] is None:
         check("%s: the mutation suite starts its server" % name, False,
@@ -314,6 +378,10 @@ def check_mutation_case(sig, name, watch, status=None):
               "got %r" % (result["status"],))
     check("%s: no server is left" % name, not result["left"],
           "pids %s still run:\n%s" % (result["left"], out[-2000:]))
+    # A signal that reaches the cleanup of mutate.py removes the directory of
+    # its run; one that reaches no handler of it cannot, and the next run does.
+    check("%s: %d run %s left" % (name, dirs, "directory is" if dirs == 1 else "directories are"),
+          len(result["dirs"]) == dirs, "found %s" % (result["dirs"],))
     check("%s: mutate.py reports no traceback" % name, "Traceback" not in out,
           out[-2000:])
 
@@ -350,6 +418,9 @@ def early_case():
                       "pid %d still runs:\n%s" % (suite_pid, open(out).read()[-2000:]))
                 check("SIGKILL in the start of a suite: no server is left", not left,
                       "pids %s still run:\n%s" % (left, open(out).read()[-2000:]))
+                dirs = run_dirs(d)
+                check("SIGKILL in the start of a suite: 1 run directory is left",
+                      len(dirs) == 1, "found %s" % (dirs,))
             finally:
                 end_run(proc, [marker, suite, d])
 
@@ -421,6 +492,112 @@ def second_signal_case(first, second):
                 check("%s: the second signal ends the script at once" % name,
                       status == -second, "status %r after %d s:\n%s"
                       % (status, GONE_SECONDS, open(out).read()[-2000:]))
+                # mutate.py gave both signals their default action before this
+                # one arrived, so no handler of it removed its directory.
+                dirs = run_dirs(d)
+                check("%s: 1 run directory is left" % name,
+                      len(dirs) == 1, "found %s" % (dirs,))
+            finally:
+                end_run(proc, [marker, suite, d])
+
+
+def write_spec(d, names):
+    """A mutation file for a run of more than one mutation at a time."""
+    spec = os.path.join(d, "many.json")
+    with open(spec, "w") as f:
+        json.dump([{"name": name, "old": "OLD", "new": name,
+                    "cases": ["stub: the mutation is killed"]} for name in names], f)
+    return spec
+
+
+def many_case():
+    """Two mutations at once, ended by a SIGKILL: the run leaves one directory,
+    which holds the directory of each mutation, and not one per mutation."""
+    with tempfile.TemporaryDirectory(prefix="mutprobe-") as d:
+        marker = "mutate-probe-many-%d" % os.getpid()
+        suite = write_script(d, "suite.py", STUB_MANY)
+        spec = write_spec(d, ["stub-one", "stub-two"])
+        extra = {"MUTATE_PROBE_MARKER": marker,
+                 "MUTATE_PROBE_PIDFILE": os.path.join(d, "servers.pid")}
+        out = os.path.join(d, "mutate.out")
+        with open(out, "w") as log:
+            proc = start_mutate(d, suite, extra, log, spec=spec, jobs=2)
+            try:
+                servers = wait_servers(extra["MUTATE_PROBE_PIDFILE"], 2, START_SECONDS)
+                if servers is None:
+                    check("SIGKILL of two mutations: both start their server", False,
+                          "fewer than 2 server pids within %d s:\n%s"
+                          % (START_SECONDS, open(out).read()[-2000:]))
+                    return
+                proc.kill()
+                wait_status(proc)
+                wait_gone([marker], None, GONE_SECONDS)
+                dirs = run_dirs(d)
+                check("SIGKILL of two mutations: 1 run directory is left",
+                      len(dirs) == 1, "found %s" % (dirs,))
+                if len(dirs) != 1:
+                    return
+                inside = sorted(os.listdir(os.path.join(d, "tmp", mutate.BASE_NAME, dirs[0])))
+                check("SIGKILL of two mutations: the directory holds both mutations",
+                      len([n for n in inside if n != mutate.LOCK_NAME]) == 2,
+                      "the directory holds %s" % (inside,))
+            finally:
+                end_run(proc, [marker, suite, d])
+
+
+def sweep_case():
+    """A run removes the directory of every run that ended, so the directory
+    that a SIGKILL leaves costs one directory until the next run."""
+    with tempfile.TemporaryDirectory(prefix="mutprobe-") as d:
+        suite = write_script(d, "suite.py", STUB_SUITE)
+        out = os.path.join(d, "mutate.out")
+        first = None
+        with open(out, "w") as log:
+            # A SIGKILL reaches no handler, so the directory of this run stays.
+            marker = "mutate-probe-sweep-first-%d" % os.getpid()
+            pidfile = os.path.join(d, "first.pid")
+            proc = start_mutate(d, suite, {"MUTATE_PROBE_MARKER": marker,
+                                           "MUTATE_PROBE_PIDFILE": pidfile,
+                                           "MUTATE_PROBE_WATCH": "1"}, log)
+            try:
+                if wait_for(pidfile, START_SECONDS) is None:
+                    check("SIGKILL of an earlier run: the mutation suite starts its server",
+                          False, "no server pid within %d s:\n%s"
+                          % (START_SECONDS, open(out).read()[-2000:]))
+                    return
+                proc.kill()
+                wait_status(proc)
+                wait_gone([marker], None, GONE_SECONDS)
+                dirs = run_dirs(d)
+                check("SIGKILL of an earlier run: 1 run directory is left",
+                      len(dirs) == 1, "found %s" % (dirs,))
+                if len(dirs) != 1:
+                    return
+                first = dirs[0]
+            finally:
+                end_run(proc, [marker, suite, d])
+            # The next run takes the directory of the run that ended away, and
+            # keeps its own until it ends.
+            marker = "mutate-probe-sweep-second-%d" % os.getpid()
+            pidfile = os.path.join(d, "second.pid")
+            proc = start_mutate(d, suite, {"MUTATE_PROBE_MARKER": marker,
+                                           "MUTATE_PROBE_PIDFILE": pidfile}, log)
+            try:
+                if wait_for(pidfile, START_SECONDS) is None:
+                    check("a run after a SIGKILL: the mutation suite starts its server",
+                          False, "no server pid within %d s:\n%s"
+                          % (START_SECONDS, open(out).read()[-2000:]))
+                    return
+                dirs = run_dirs(d)
+                check("a run after a SIGKILL: it removes the directory of the run that ended",
+                      first not in dirs, "the directories are %s" % (dirs,))
+                check("a run after a SIGKILL: it keeps the directory of its own run",
+                      len(dirs) == 1, "found %s" % (dirs,))
+                proc.send_signal(signal.SIGTERM)
+                wait_status(proc)
+                dirs = run_dirs(d)
+                check("a run after a SIGKILL: SIGTERM removes its own directory",
+                      not dirs, "found %s" % (dirs,))
             finally:
                 end_run(proc, [marker, suite, d])
 
@@ -429,18 +606,23 @@ def main():
     print("== mutate.py interrupts")
     # SIGINT is the interrupt that Ctrl-C gives: it holds that this file can see
     # a leak at all. No watch of the parent runs here, so the two cases that the
-    # cleanup of mutate.py covers hold that cleanup alone.
+    # cleanup of mutate.py covers hold that cleanup alone, and both remove the
+    # directory of their run.
     check_mutation_case(signal.SIGINT, "SIGINT", watch=False, status=128 + signal.SIGINT)
     # SIGTERM ended the script at once, so the suites kept their servers.
     check_mutation_case(signal.SIGTERM, "SIGTERM", watch=False, status=128 + signal.SIGTERM)
     # SIGKILL runs no handler of mutate.py, so only a watch of the parent in the
-    # suite can end its servers.
-    check_mutation_case(signal.SIGKILL, "SIGKILL", watch=True, status=-signal.SIGKILL)
+    # suite can end its servers, and the directory of the run stays.
+    check_mutation_case(signal.SIGKILL, "SIGKILL", watch=True, status=-signal.SIGKILL, dirs=1)
     # The same kill, earlier: before the suite reaches its watch.
     early_case()
     # A cleanup that waits ends at once on a second signal, of either kind.
     second_signal_case(signal.SIGINT, signal.SIGTERM)
     second_signal_case(signal.SIGTERM, signal.SIGINT)
+    # One directory per run, and not one per mutation (#1337).
+    many_case()
+    # A run removes the directory of a run that ended.
+    sweep_case()
     # The real suite, so that a dropped call of the watch in its main() fails.
     suite_case()
     print("\n%d failed" % FAILED)
