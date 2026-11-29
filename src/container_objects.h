@@ -381,8 +381,13 @@ struct ObjMap : public Obj {
                       const KeyEq& eq, bool& eqFailed);
     bool mapGetHashed(const Value& key, uint32_t hash, const KeyEq& eq,
                       Value& out) const;
+    // It does not shrink the buckets: Runtime::mapDelKey calls
+    // shrinkIfSparse() after it, unless a print is in progress.
     bool mapDelHashed(const Value& key, uint32_t hash, const KeyEq& eq,
                       bool& eqFailed);
+    // Shrinks buckets that removals left sparse (CoreHashMap::shrinkIfSparse).
+    // It can collect, so the caller roots this ObjMap.
+    void shrinkIfSparse() { m_map.shrinkIfSparse(); }
 
   private:
     [[nodiscard]] Collector* collector() const {

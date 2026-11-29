@@ -175,6 +175,5 @@ bool ObjMap::mapDelHashed(const Value& key, uint32_t hash, const KeyEq& eq,
     }
     m_map.removeAt(existing);
     ++version;
-    m_map.shrinkIfSparse();
     return true;
 }

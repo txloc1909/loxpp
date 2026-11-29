@@ -3495,8 +3495,15 @@ Runtime::OpResult Runtime::mapDelKey(ObjMap* map, const Value& key,
             }
             return r;
         };
-        map->mapDelHashed(key, *hash, eq, eqFailed);
+        const bool removed = map->mapDelHashed(key, *hash, eq, eqFailed);
         result = m_mapKeyStatus;
+        // A print walks the buckets of the Map that it renders, and a __str__
+        // can remove keys from it. A shrink there would move the entries
+        // that the walk has not reached, so the Map shrinks at its next
+        // removal or insert after the print.
+        if (removed && !canonicalStringifyActive()) {
+            map->shrinkIfSparse();
+        }
     }
     if (is<Obj*>(key)) {
         m_mm.popTempRoot();
