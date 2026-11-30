@@ -42,11 +42,13 @@ A signal can also arrive before the run directory exists. A SIGTERM in that
 window leaves no directory at all (#1416): mutate.py holds the start open for
 MUTATE_START_PAUSE seconds, so this file can end the process inside it.
 
-The base directory of the run names the uid of its user (#1417). Three cases
-hold that: a file at the old fixed name does not stop a run, a file at the name
-of this user ends the run with one message that names that path, and a
-read-only base directory of this user ends it the same way. That last case runs
-only when this file is not root, because root ignores the mode.
+The base directory of the run names the uid of its user (#1417). The cases
+below hold that: a file at the old fixed name does not stop a run, a file at
+the name of this user ends the run with one message that names that path, and
+so does a base directory that this user cannot use, in each of the shapes that
+fails at a different call: a base directory that a run made read-only, one
+with no gate file and no write access, and one with no read access. The last
+three run only when this file is not root, because root ignores the mode.
 
 Usage:
     tests/check_mutate_interrupt.py
@@ -532,11 +534,12 @@ def second_signal_case(first, second):
                 end_run(proc, [marker, suite, d])
 
 
-def start_window_case():
-    """A SIGTERM that arrives while mutate.py still makes its run directory
-    leaves no directory: the cleanup of main() finds the directory by the pid
-    in its name, and needs no local of main() that the signal got to first."""
-    name = "SIGTERM in the start of a run"
+def start_window_case(sig):
+    """A signal that arrives while mutate.py still makes its run directory leaves
+    no directory: the cleanup of main() finds the directory by the pid in its
+    name, and needs no local of main() that the signal got to first. Both
+    signals of the interrupt reach that cleanup, so both run here."""
+    name = "%s in the start of a run" % signal.Signals(sig).name
     with tempfile.TemporaryDirectory(prefix="mutprobe-") as d:
         suite = write_script(d, "suite.py", STUB_SUITE)
         extra = {"MUTATE_PROBE_MARKER": "unused",
@@ -551,13 +554,13 @@ def start_window_case():
                           "no run directory within %d s:\n%s"
                           % (START_SECONDS, open(out).read()[-2000:]))
                     return
-                proc.send_signal(signal.SIGTERM)
+                proc.send_signal(sig)
                 status = wait_status(proc)
                 text = open(out).read()
                 check("%s: mutate.py ends" % name, status is not None,
                       "still runs %d s after the signal:\n%s" % (WAIT_SECONDS, text[-2000:]))
-                check("%s: the exit status is %d" % (name, 128 + signal.SIGTERM),
-                      status == 128 + signal.SIGTERM, "got %r" % (status,))
+                check("%s: the exit status is %d" % (name, 128 + sig),
+                      status == 128 + sig, "got %r" % (status,))
                 dirs = run_dirs(d)
                 check("%s: 0 run directories are left" % name, not dirs,
                       "found %s" % (dirs,))
@@ -618,8 +621,8 @@ def base_unusable_case():
                       "status %r:\n%s" % (status, text[-2000:]))
                 check("%s: the message names path %s" % (name, base), base in text,
                       text[-2000:])
-                check("%s: the message names the uid of its user" % name,
-                      base.endswith("-%d" % os.getuid()), base)
+                check("%s: the base name holds the uid of its user" % name,
+                      mutate.BASE_NAME.endswith("-%d" % os.getuid()), base)
                 check("%s: the run reports no traceback" % name, "Traceback" not in text,
                       text[-2000:])
             finally:
@@ -627,10 +630,11 @@ def base_unusable_case():
 
 
 def base_read_only_case():
-    """A base directory of this user that no one can write ends the run the same
-    way as a file does, and not with a traceback. The base directory exists
-    here, so this case fails at the open of the gate file and at no earlier
-    call."""
+    """A base directory that a run made and that then becomes read-only ends the
+    next run with one message, and no traceback. The first run leaves its gate
+    file there, and the open of that file needs write access to the file only,
+    so the second run gets past it and fails later, at the make of its own
+    directory. This is the shape that a base directory takes in the field."""
     name = "a base directory that is read-only"
     if os.getuid() == 0:
         print("  skip %s: root ignores the mode" % name)
@@ -638,8 +642,51 @@ def base_read_only_case():
     with tempfile.TemporaryDirectory(prefix="mutprobe-") as d:
         suite = write_script(d, "suite.py", STUB_KILL)
         base = os.path.join(d, "tmp", mutate.BASE_NAME)
+        out = os.path.join(d, "mutate.out")
+        with open(out, "w") as log:
+            first = start_mutate(d, suite, {"MUTATE_PROBE_MARKER": "unused"}, log)
+            try:
+                status = wait_status(first)
+                check("%s: the first run makes the base directory" % name,
+                      status == 0 and os.path.isfile(os.path.join(base, mutate.GATE_NAME)),
+                      "status %r, base holds %s"
+                      % (status, os.listdir(base) if os.path.isdir(base) else "no directory"))
+            finally:
+                end_run(first, [suite, d])
+            try:
+                os.chmod(base, 0o500)
+                proc = start_mutate(d, suite, {"MUTATE_PROBE_MARKER": "unused"}, log)
+                try:
+                    status = wait_status(proc)
+                    text = open(out).read()
+                    check("%s: the second run exits with 1" % name, status == 1,
+                          "status %r:\n%s" % (status, text[-2000:]))
+                    check("%s: the message names path %s" % (name, base), base in text,
+                          text[-2000:])
+                    check("%s: the run reports no traceback" % name, "Traceback" not in text,
+                          text[-2000:])
+                finally:
+                    end_run(proc, [suite, d])
+            finally:
+                os.chmod(base, 0o700)
+
+
+def base_shape_case(name, mode, gate):
+    """A base directory that this user cannot use ends the run with one message
+    that names the path, and no traceback. `mode` and `gate` pick the call that
+    fails first: the open of the gate file when the base directory has no gate
+    file, and the sweep when it has no read access."""
+    if os.getuid() == 0:
+        print("  skip %s: root ignores the mode" % name)
+        return
+    with tempfile.TemporaryDirectory(prefix="mutprobe-") as d:
+        suite = write_script(d, "suite.py", STUB_KILL)
+        base = os.path.join(d, "tmp", mutate.BASE_NAME)
         os.makedirs(base)
-        os.chmod(base, 0o500)
+        if gate:
+            with open(os.path.join(base, mutate.GATE_NAME), "w"):
+                pass
+        os.chmod(base, mode)
         out = os.path.join(d, "mutate.out")
         try:
             with open(out, "w") as log:
@@ -678,7 +725,7 @@ def normal_case():
                       not dirs, "found %s" % (dirs,))
                 base = os.path.join(d, "tmp", mutate.BASE_NAME)
                 mode = os.stat(base).st_mode & 0o777
-                check("a run that reaches its end: the base directory is private to its user",
+                check("a run that reaches its end: the base directory that it makes is private",
                       mode == 0o700, "mode is %o" % mode)
             finally:
                 end_run(proc, [suite, d])
@@ -805,11 +852,18 @@ def main():
     # One directory per run, and not one per mutation (#1337).
     many_case()
     # A signal in the window of the start leaves no directory either (#1416).
-    start_window_case()
+    # Both signals of the interrupt reach the same cleanup, so both run.
+    start_window_case(signal.SIGINT)
+    start_window_case(signal.SIGTERM)
     # The base directory names the uid of its user (#1417).
     base_name_case()
     base_unusable_case()
+    # The field shape: a base directory that a run made, and that then lost its
+    # write access, keeps its gate file, so the run fails later, at mkdtemp.
     base_read_only_case()
+    # The same rule at the two calls before mkdtemp.
+    base_shape_case("a base directory with no gate and no write access", 0o500, gate=False)
+    base_shape_case("a base directory with no read access", 0o300, gate=True)
     # A run that reaches its end leaves no directory either.
     normal_case()
     # A run removes the directory of a run that ended.

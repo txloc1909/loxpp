@@ -36,9 +36,8 @@
 # ended, which the kernel tells it by releasing those locks.
 #
 # The base directory that holds those run directories names the uid of its
-# owner: on a host with several users, the first user who makes a fixed name
-# owns it, and every run of another user then fails on a path that it cannot
-# write.
+# maker: on a host with several users, a fixed name is the path of the first
+# user who makes it, and every run of another user then shares that path.
 import argparse
 import concurrent.futures
 import fcntl
@@ -55,8 +54,9 @@ import time
 # Every run directory of one user lives in this one directory of the temp
 # directory; GATE_NAME orders the removal of the ended runs with the creation
 # of a new run, so no run removes a directory that another run is creating.
-# The uid keeps the runs of one user away from the path of another user's run,
-# which that user could not write.
+# The uid keeps a run away from the base directory of another user, which that
+# user cannot make. A base directory that is already there is used as it is,
+# whatever its owner and its mode.
 BASE_NAME = "loxpp-mutate-%d" % os.getuid()
 RUN_PREFIX = "mut-run-"
 LOCK_NAME = ".lock"
@@ -107,38 +107,42 @@ def own_prefix():
 
 def start_run_dir():
     """Removes the directories of the runs that ended, then makes the directory
-    of this run and takes its lock, and returns the path. end_run_dir removes it."""
+    of this run and takes its lock, and returns the path. end_run_dir removes it.
+
+    Every call of the start is inside the handler below: a base directory of
+    another owner or mode can let the make and the open of the gate through and
+    fail at the sweep, the make of the run directory, or a lock after it."""
     global _run_lock
     base = os.path.join(tempfile.gettempdir(), BASE_NAME)
     try:
         os.makedirs(base, mode=0o700, exist_ok=True)
         gate = os.open(os.path.join(base, GATE_NAME), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            # A run holds the gate until its own lock is held, so a removal of
+            # another run cannot take this directory for that of a run that ended.
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            for name in sorted(os.listdir(base)):
+                if name.startswith(RUN_PREFIX):
+                    d = os.path.join(base, name)
+                    if not owner_alive(d):
+                        shutil.rmtree(d, ignore_errors=True)
+            path = tempfile.mkdtemp(prefix=own_prefix(), dir=base)
+            _run_lock = os.open(os.path.join(path, LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(_run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(gate)
     except OSError as e:
         # A run that cannot hold its mutants must name the path that failed: the
         # temp directory comes from the environment (TMPDIR), so a traceback
         # leaves the reader to find it.
         sys.exit("mutate.py: cannot use the run directory %s: %s"
                  % (base, e.strerror or e))
-    # A run holds the gate until its own lock is held, so a removal of another
-    # run cannot take this directory for that of a run that ended.
-    fcntl.flock(gate, fcntl.LOCK_EX)
-    try:
-        for name in sorted(os.listdir(base)):
-            if name.startswith(RUN_PREFIX):
-                d = os.path.join(base, name)
-                if not owner_alive(d):
-                    shutil.rmtree(d, ignore_errors=True)
-        path = tempfile.mkdtemp(prefix=own_prefix(), dir=base)
-        _run_lock = os.open(os.path.join(path, LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(_run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        # check_mutate_interrupt.py holds this call open here, in the window in
-        # which the run directory exists and start_run_dir has not returned.
-        pause = os.environ.get("MUTATE_START_PAUSE")
-        if pause:
-            time.sleep(float(pause))
-        return path
-    finally:
-        os.close(gate)
+    # check_mutate_interrupt.py holds this call open here, in the window in
+    # which the run directory exists and start_run_dir has not returned.
+    pause = os.environ.get("MUTATE_START_PAUSE")
+    if pause:
+        time.sleep(float(pause))
+    return path
 
 
 def end_run_dir():
