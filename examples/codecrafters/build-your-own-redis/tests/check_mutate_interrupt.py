@@ -38,6 +38,10 @@ it. Three cases hold that directory directly:
   it by releasing the lock that the run held, so a SIGKILL costs one directory
   until the next run and not one per mutation forever.
 
+A signal can also arrive before the run directory exists. A SIGTERM in that
+window leaves no directory at all (#1416): mutate.py holds the start open for
+MUTATE_START_PAUSE seconds, so this file can end the process inside it.
+
 The base directory of the run names the uid of its user (#1417). Two cases hold
 that: a file at the old fixed name does not stop a run, and a file at the name
 of this user ends the run with one message that names that path, and no
@@ -75,6 +79,9 @@ WAIT_SECONDS = 20
 GONE_SECONDS = 15
 # The window of the case that kills a parent before its suite starts the watch.
 RACE_SECONDS = 1
+# How long mutate.py holds its start open for the case that ends it inside that
+# window. mutate.py reads MUTATE_START_PAUSE.
+START_PAUSE_SECONDS = 3
 # How long a cleanup that waits is given to reach its wait, before the case that
 # ends it with a second signal sends that signal.
 SECOND_SECONDS = 0.5
@@ -318,6 +325,17 @@ def run_dirs(d):
         return []
 
 
+def wait_run_dir(d, seconds):
+    """Waits until a run of the case holds a run directory, so the case knows
+    that the run is inside the window that MUTATE_START_PAUSE holds open."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if run_dirs(d):
+            return True
+        time.sleep(0.02)
+    return False
+
+
 def wait_servers(pidfile, count, seconds):
     deadline = time.time() + seconds
     while time.time() < deadline:
@@ -511,6 +529,41 @@ def second_signal_case(first, second):
                       len(dirs) == 1, "found %s" % (dirs,))
             finally:
                 end_run(proc, [marker, suite, d])
+
+
+def start_window_case():
+    """A SIGTERM that arrives while mutate.py still makes its run directory
+    leaves no directory: the cleanup of main() finds the directory by the pid
+    in its name, and needs no local of main() that the signal got to first."""
+    name = "SIGTERM in the start of a run"
+    with tempfile.TemporaryDirectory(prefix="mutprobe-") as d:
+        suite = write_script(d, "suite.py", STUB_SUITE)
+        extra = {"MUTATE_PROBE_MARKER": "unused",
+                 "MUTATE_PROBE_PIDFILE": os.path.join(d, "server.pid"),
+                 "MUTATE_START_PAUSE": str(START_PAUSE_SECONDS)}
+        out = os.path.join(d, "mutate.out")
+        with open(out, "w") as log:
+            proc = start_mutate(d, suite, extra, log)
+            try:
+                if not wait_run_dir(d, START_SECONDS + START_PAUSE_SECONDS):
+                    check("%s: the run makes its directory" % name, False,
+                          "no run directory within %d s:\n%s"
+                          % (START_SECONDS, open(out).read()[-2000:]))
+                    return
+                proc.send_signal(signal.SIGTERM)
+                status = wait_status(proc)
+                text = open(out).read()
+                check("%s: mutate.py ends" % name, status is not None,
+                      "still runs %d s after the signal:\n%s" % (WAIT_SECONDS, text[-2000:]))
+                check("%s: the exit status is %d" % (name, 128 + signal.SIGTERM),
+                      status == 128 + signal.SIGTERM, "got %r" % (status,))
+                dirs = run_dirs(d)
+                check("%s: 0 run directories are left" % name, not dirs,
+                      "found %s" % (dirs,))
+                check("%s: mutate.py reports no traceback" % name, "Traceback" not in text,
+                      text[-2000:])
+            finally:
+                end_run(proc, [suite, d])
 
 
 def base_name_case():
@@ -717,6 +770,8 @@ def main():
     second_signal_case(signal.SIGTERM, signal.SIGINT)
     # One directory per run, and not one per mutation (#1337).
     many_case()
+    # A signal in the window of the start leaves no directory either (#1416).
+    start_window_case()
     # The base directory names the uid of its user (#1417).
     base_name_case()
     base_unusable_case()
