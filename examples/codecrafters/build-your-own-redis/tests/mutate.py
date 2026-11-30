@@ -34,6 +34,10 @@
 # that directory for its whole life. A signal that runs no handler cannot
 # remove it, so each run first removes the directories of the runs that have
 # ended, which the kernel tells it by releasing those locks.
+#
+# The base directory that holds those run directories names the uid of its
+# maker: on a host with several users, a fixed name is the path of the first
+# user who makes it, and every run of another user then shares that path.
 import argparse
 import concurrent.futures
 import fcntl
@@ -45,11 +49,15 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
-# Every run directory lives in this one directory of the temp directory; GATE
-# orders the removal of the ended runs with the creation of a new run, so no
-# run removes a directory that another run is creating.
-BASE_NAME = "loxpp-mutate"
+# Every run directory of one user lives in this one directory of the temp
+# directory; GATE_NAME orders the removal of the ended runs with the creation
+# of a new run, so no run removes a directory that another run is creating.
+# The uid keeps a run away from the base directory of another user, which that
+# user cannot make. A base directory that is already there is used as it is,
+# whatever its owner and its mode.
+BASE_NAME = "loxpp-mutate-%d" % os.getuid()
 RUN_PREFIX = "mut-run-"
 LOCK_NAME = ".lock"
 GATE_NAME = "gate"
@@ -57,6 +65,7 @@ GATE_NAME = "gate"
 _lock = threading.Lock()
 _live = set()  # suite processes that are running now
 _stopping = False
+_run_lock = None  # the lock of the run directory, once the run has one
 
 
 class Stopping(Exception):
@@ -89,35 +98,74 @@ def owner_alive(d):
         os.close(fd)
 
 
+def own_prefix():
+    """The prefix of every run directory that this process makes. The name of
+    such a directory holds its pid, so end_run_dir finds the directory from the
+    pid alone, whatever a signal reached."""
+    return "%s%d-" % (RUN_PREFIX, os.getpid())
+
+
 def start_run_dir():
-    """Removes the directories of the runs that ended, then returns (path, lock)
-    of the directory of this run, which holds the lock until end_run_dir."""
+    """Removes the directories of the runs that ended, then makes the directory
+    of this run and takes its lock, and returns the path. end_run_dir removes it.
+
+    Every call of the start is inside the handler below: a base directory of
+    another owner or mode can let the make and the open of the gate through and
+    fail at the sweep, the make of the run directory, or a lock after it."""
+    global _run_lock
     base = os.path.join(tempfile.gettempdir(), BASE_NAME)
-    os.makedirs(base, exist_ok=True)
-    gate = os.open(os.path.join(base, GATE_NAME), os.O_RDWR | os.O_CREAT, 0o600)
-    # A run holds the gate until its own lock is held, so a removal of another
-    # run cannot take this directory for that of a run that ended.
-    fcntl.flock(gate, fcntl.LOCK_EX)
     try:
-        for name in sorted(os.listdir(base)):
-            if name.startswith(RUN_PREFIX):
-                d = os.path.join(base, name)
-                if not owner_alive(d):
-                    shutil.rmtree(d, ignore_errors=True)
-        path = tempfile.mkdtemp(prefix="%s%d-" % (RUN_PREFIX, os.getpid()), dir=base)
-        lock = os.open(os.path.join(path, LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return path, lock
-    finally:
-        os.close(gate)
+        os.makedirs(base, mode=0o700, exist_ok=True)
+        gate = os.open(os.path.join(base, GATE_NAME), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            # A run holds the gate until its own lock is held, so a removal of
+            # another run cannot take this directory for that of a run that ended.
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            for name in sorted(os.listdir(base)):
+                if name.startswith(RUN_PREFIX):
+                    d = os.path.join(base, name)
+                    if not owner_alive(d):
+                        shutil.rmtree(d, ignore_errors=True)
+            path = tempfile.mkdtemp(prefix=own_prefix(), dir=base)
+            _run_lock = os.open(os.path.join(path, LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(_run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(gate)
+    except OSError as e:
+        # A run that cannot hold its mutants must name the path that failed: the
+        # temp directory comes from the environment (TMPDIR), so a traceback
+        # leaves the reader to find it.
+        sys.exit("mutate.py: cannot use the run directory %s: %s"
+                 % (base, e.strerror or e))
+    # check_mutate_interrupt.py holds this call open here, in the window in
+    # which the run directory exists and start_run_dir has not returned.
+    pause = os.environ.get("MUTATE_START_PAUSE")
+    if pause:
+        time.sleep(float(pause))
+    return path
 
 
-def end_run_dir(path, lock):
-    """Removes the mutants of this run, and then gives up the lock of its
-    directory. A suite that still runs has its mutant open, but this run is
-    ending, so its directory goes anyway."""
-    shutil.rmtree(path, ignore_errors=True)
-    os.close(lock)
+def end_run_dir():
+    """Removes every run directory of this process, and then gives up the lock
+    of it. A suite that still runs has its mutant open, but this run is ending,
+    so its directory goes anyway.
+
+    The pid in the name finds the directory, so this call needs no path: a
+    signal can end the process before start_run_dir returns, and the directory
+    must go then too."""
+    global _run_lock
+    base = os.path.join(tempfile.gettempdir(), BASE_NAME)
+    try:
+        names = os.listdir(base)
+    except OSError:
+        names = []  # the base directory that start_run_dir could not use
+    prefix = own_prefix()
+    for name in names:
+        if name.startswith(prefix):
+            shutil.rmtree(os.path.join(base, name), ignore_errors=True)
+    if _run_lock is not None:
+        os.close(_run_lock)
+        _run_lock = None
 
 
 def start_suite(argv):
@@ -287,9 +335,11 @@ def main():
     text = open(args.source).read()
     mutations = json.load(open(args.spec))
     bad = 0
-    run_dir, run_lock = start_run_dir()
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs)
     try:
+        # The try covers the start too: a signal that meets start_run_dir must
+        # reach the cleanup, and the pid in the name of the directory finds it.
+        run_dir = start_run_dir()
         futures = [pool.submit(run_mutation, m, text, args.loxpp, args.suite, run_dir)
                    for m in mutations]
         for future in futures:
@@ -301,7 +351,7 @@ def main():
         pool.shutdown(wait=False, cancel_futures=True)
         stop_all()
         pool.shutdown(wait=True)
-        end_run_dir(run_dir, run_lock)
+        end_run_dir()
     sys.exit(1 if bad else 0)
 
 
