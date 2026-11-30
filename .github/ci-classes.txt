@@ -23,7 +23,10 @@
 #                  steps test their own gate.
 #   gc             the steps that run each collector: the suites with `incremental`,
 #                  the comparison of the collectors, the pause gate and the Redis
-#                  load. A change of the heap or of the collector selects them.
+#                  load. It also selects the checks of the GC scripts that need a
+#                  release build; native-checks selects their step in the
+#                  release leg too. A change of the heap or of the collector
+#                  selects them.
 #   jvm            the JVM backend job
 #   qbe            the QBE backend job
 #   cross          the checks that compare native with the bootstrap interpreter

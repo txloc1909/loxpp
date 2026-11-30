@@ -1410,7 +1410,10 @@ jobs:
   # percentile of the steps and MMU(10 ms) on the best of three runs, because
   # a shared host stalls a process now and then. The allocator stall is
   # printed on its own and is not part of the goal. tools/check_gc_pause.py
-  # says the limits.
+  # says the limits. The last step of the job is not part of this gate: it runs
+  # four checks that need a release build, among them the saved counts of the
+  # stw collector and the stall records. So a red job can have a cause other
+  # than the pause.
   gc-pause:
     name: GC pause gate (incremental)
     needs: changes
