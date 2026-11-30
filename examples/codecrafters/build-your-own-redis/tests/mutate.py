@@ -29,15 +29,30 @@
 # both reach that cleanup, with exit status 130 and 143. A SIGKILL reaches no
 # handler of this script, so a suite ends its own servers when its parent is
 # gone (run_stages.py, watch_parent).
+#
+# The mutants of one run live in one directory, and the run holds a lock on
+# that directory for its whole life. A signal that runs no handler cannot
+# remove it, so each run first removes the directories of the runs that have
+# ended, which the kernel tells it by releasing those locks.
 import argparse
 import concurrent.futures
+import fcntl
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
+
+# Every run directory lives in this one directory of the temp directory; GATE
+# orders the removal of the ended runs with the creation of a new run, so no
+# run removes a directory that another run is creating.
+BASE_NAME = "loxpp-mutate"
+RUN_PREFIX = "mut-run-"
+LOCK_NAME = ".lock"
+GATE_NAME = "gate"
 
 _lock = threading.Lock()
 _live = set()  # suite processes that are running now
@@ -46,6 +61,63 @@ _stopping = False
 
 class Stopping(Exception):
     """Raised in a worker that would start a suite after an interrupt."""
+
+
+def owner_alive(d):
+    """True when the run that owns d still holds the lock of d.
+
+    The kernel releases an flock when its holder ends, so a run that a SIGKILL
+    ended holds nothing, and its directory is stale at once. A directory that
+    another user owns answers EACCES, which counts as alive: this run cannot
+    remove it in any case.
+    """
+    try:
+        fd = os.open(os.path.join(d, LOCK_NAME), os.O_RDWR)
+    except FileNotFoundError:
+        return False  # the run that made d never took its lock
+    except OSError:
+        # A lock that this run cannot read is not one that it can judge: an
+        # ended run leaves a directory for the next run, which is cheap, and a
+        # live run that loses its directory is not.
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False  # the lock was free, so its owner has ended
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def start_run_dir():
+    """Removes the directories of the runs that ended, then returns (path, lock)
+    of the directory of this run, which holds the lock until end_run_dir."""
+    base = os.path.join(tempfile.gettempdir(), BASE_NAME)
+    os.makedirs(base, exist_ok=True)
+    gate = os.open(os.path.join(base, GATE_NAME), os.O_RDWR | os.O_CREAT, 0o600)
+    # A run holds the gate until its own lock is held, so a removal of another
+    # run cannot take this directory for that of a run that ended.
+    fcntl.flock(gate, fcntl.LOCK_EX)
+    try:
+        for name in sorted(os.listdir(base)):
+            if name.startswith(RUN_PREFIX):
+                d = os.path.join(base, name)
+                if not owner_alive(d):
+                    shutil.rmtree(d, ignore_errors=True)
+        path = tempfile.mkdtemp(prefix="%s%d-" % (RUN_PREFIX, os.getpid()), dir=base)
+        lock = os.open(os.path.join(path, LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return path, lock
+    finally:
+        os.close(gate)
+
+
+def end_run_dir(path, lock):
+    """Removes the mutants of this run, and then gives up the lock of its
+    directory. A suite that still runs has its mutant open, but this run is
+    ending, so its directory goes anyway."""
+    shutil.rmtree(path, ignore_errors=True)
+    os.close(lock)
 
 
 def start_suite(argv):
@@ -124,14 +196,16 @@ def apply_edits(m, text):
     return mutant, None
 
 
-def run_mutation(m, text, loxpp, suite):
+def run_mutation(m, text, loxpp, suite, run_dir):
     """Returns (line, bad) for one mutation. bad is True when it is alive or its old text is not unique."""
     cases = m["cases"]
     mutant, skip = apply_edits(m, text)
     if skip is not None:
         return skip, True
-    # The directory is removed on every exit path, including a timeout or a crash.
-    with tempfile.TemporaryDirectory(prefix="mut-") as d:
+    # The directory of the mutation goes on every exit path that runs, and the
+    # run directory of a run that no handler of it reached holds what a signal
+    # left until the next run removes it.
+    with tempfile.TemporaryDirectory(prefix="mut-", dir=run_dir) as d:
         lox = os.path.join(d, "redis.lox")
         with open(lox, "w") as f:
             f.write(mutant)
@@ -213,9 +287,11 @@ def main():
     text = open(args.source).read()
     mutations = json.load(open(args.spec))
     bad = 0
+    run_dir, run_lock = start_run_dir()
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs)
     try:
-        futures = [pool.submit(run_mutation, m, text, args.loxpp, args.suite) for m in mutations]
+        futures = [pool.submit(run_mutation, m, text, args.loxpp, args.suite, run_dir)
+                   for m in mutations]
         for future in futures:
             line, is_bad = future.result()
             print(line)
@@ -225,6 +301,7 @@ def main():
         pool.shutdown(wait=False, cancel_futures=True)
         stop_all()
         pool.shutdown(wait=True)
+        end_run_dir(run_dir, run_lock)
     sys.exit(1 if bad else 0)
 
 
