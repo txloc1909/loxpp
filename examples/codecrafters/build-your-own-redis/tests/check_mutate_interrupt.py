@@ -38,6 +38,11 @@ it. Three cases hold that directory directly:
   it by releasing the lock that the run held, so a SIGKILL costs one directory
   until the next run and not one per mutation forever.
 
+The base directory of the run names the uid of its user (#1417). Two cases hold
+that: a file at the old fixed name does not stop a run, and a file at the name
+of this user ends the run with one message that names that path, and no
+traceback.
+
 Usage:
     tests/check_mutate_interrupt.py
 
@@ -508,6 +513,65 @@ def second_signal_case(first, second):
                 end_run(proc, [marker, suite, d])
 
 
+def base_name_case():
+    """The base directory names the uid of its user, so a file at the old fixed
+    name does not stop a run (#1417). Before the uid was in the name, that file
+    was the base directory of every user."""
+    name = "a file at the old base name"
+    with tempfile.TemporaryDirectory(prefix="mutprobe-") as d:
+        suite = write_script(d, "suite.py", STUB_KILL)
+        tmp = os.path.join(d, "tmp")
+        os.makedirs(tmp, exist_ok=True)
+        with open(os.path.join(tmp, "loxpp-mutate"), "w") as f:
+            f.write("not a directory\n")
+        out = os.path.join(d, "mutate.out")
+        with open(out, "w") as log:
+            proc = start_mutate(d, suite, {"MUTATE_PROBE_MARKER": "unused"}, log)
+            try:
+                status = wait_status(proc)
+                text = open(out).read()
+                check("%s: the run reaches its end" % name, status == 0,
+                      "status %r:\n%s" % (status, text[-2000:]))
+                check("%s: it reports the kill" % name, "killed stub" in text,
+                      text[-2000:])
+                check("%s: no run directory is left" % name, not run_dirs(d),
+                      "found %s" % (run_dirs(d),))
+                check("%s: the old name is not touched" % name,
+                      os.path.isfile(os.path.join(tmp, "loxpp-mutate")),
+                      "the run took the file away")
+            finally:
+                end_run(proc, [suite, d])
+
+
+def base_unusable_case():
+    """A base directory that is a file ends the run with one message that names
+    that path, and no traceback: a run that cannot hold its mutants must say
+    which path failed, and the path comes from TMPDIR."""
+    name = "a base directory that is a file"
+    with tempfile.TemporaryDirectory(prefix="mutprobe-") as d:
+        suite = write_script(d, "suite.py", STUB_KILL)
+        base = os.path.join(d, "tmp", mutate.BASE_NAME)
+        os.makedirs(os.path.dirname(base), exist_ok=True)
+        with open(base, "w") as f:
+            f.write("not a directory\n")
+        out = os.path.join(d, "mutate.out")
+        with open(out, "w") as log:
+            proc = start_mutate(d, suite, {"MUTATE_PROBE_MARKER": "unused"}, log)
+            try:
+                status = wait_status(proc)
+                text = open(out).read()
+                check("%s: the run exits with 1" % name, status == 1,
+                      "status %r:\n%s" % (status, text[-2000:]))
+                check("%s: the message names path %s" % (name, base), base in text,
+                      text[-2000:])
+                check("%s: the message names the uid of its user" % name,
+                      base.endswith("-%d" % os.getuid()), base)
+                check("%s: the run reports no traceback" % name, "Traceback" not in text,
+                      text[-2000:])
+            finally:
+                end_run(proc, [suite, d])
+
+
 def normal_case():
     """A run that reaches its end removes the directory of its run, so it leaves
     no directory, as a run that a signal ended through the cleanup leaves none."""
@@ -525,6 +589,10 @@ def normal_case():
                 dirs = run_dirs(d)
                 check("a run that reaches its end: no run directory is left",
                       not dirs, "found %s" % (dirs,))
+                base = os.path.join(d, "tmp", mutate.BASE_NAME)
+                mode = os.stat(base).st_mode & 0o777
+                check("a run that reaches its end: the base directory is private to its user",
+                      mode == 0o700, "mode is %o" % mode)
             finally:
                 end_run(proc, [suite, d])
 
@@ -649,6 +717,9 @@ def main():
     second_signal_case(signal.SIGTERM, signal.SIGINT)
     # One directory per run, and not one per mutation (#1337).
     many_case()
+    # The base directory names the uid of its user (#1417).
+    base_name_case()
+    base_unusable_case()
     # A run that reaches its end leaves no directory either.
     normal_case()
     # A run removes the directory of a run that ended.

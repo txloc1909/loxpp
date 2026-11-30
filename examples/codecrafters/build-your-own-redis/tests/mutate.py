@@ -34,6 +34,11 @@
 # that directory for its whole life. A signal that runs no handler cannot
 # remove it, so each run first removes the directories of the runs that have
 # ended, which the kernel tells it by releasing those locks.
+#
+# The base directory that holds those run directories names the uid of its
+# owner: on a host with several users, the first user who makes a fixed name
+# owns it, and every run of another user then fails on a path that it cannot
+# write.
 import argparse
 import concurrent.futures
 import fcntl
@@ -46,10 +51,12 @@ import sys
 import tempfile
 import threading
 
-# Every run directory lives in this one directory of the temp directory; GATE
-# orders the removal of the ended runs with the creation of a new run, so no
-# run removes a directory that another run is creating.
-BASE_NAME = "loxpp-mutate"
+# Every run directory of one user lives in this one directory of the temp
+# directory; GATE_NAME orders the removal of the ended runs with the creation
+# of a new run, so no run removes a directory that another run is creating.
+# The uid keeps the runs of one user away from the path of another user's run,
+# which that user could not write.
+BASE_NAME = "loxpp-mutate-%d" % os.getuid()
 RUN_PREFIX = "mut-run-"
 LOCK_NAME = ".lock"
 GATE_NAME = "gate"
@@ -93,8 +100,15 @@ def start_run_dir():
     """Removes the directories of the runs that ended, then returns (path, lock)
     of the directory of this run, which holds the lock until end_run_dir."""
     base = os.path.join(tempfile.gettempdir(), BASE_NAME)
-    os.makedirs(base, exist_ok=True)
-    gate = os.open(os.path.join(base, GATE_NAME), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os.makedirs(base, mode=0o700, exist_ok=True)
+        gate = os.open(os.path.join(base, GATE_NAME), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as e:
+        # A run that cannot hold its mutants must name the path that failed: the
+        # temp directory comes from the environment (TMPDIR), so a traceback
+        # leaves the reader to find it.
+        sys.exit("mutate.py: cannot use the run directory %s: %s"
+                 % (base, e.strerror or e))
     # A run holds the gate until its own lock is held, so a removal of another
     # run cannot take this directory for that of a run that ended.
     fcntl.flock(gate, fcntl.LOCK_EX)
