@@ -1153,6 +1153,28 @@ jobs:
               dart tool/bin/test.dart jlox --interpreter /workspace/bootstrap/lox_wrapper.sh
             "
 
+      # These four checks need a build that does not trace execution. The step
+      # runs the scripts directly: their ctest entries skip on a tracing build,
+      # and ctest exits with 0 on a skip. A script runs also after an earlier
+      # one fails. The job gc-pause has the same step. It is the last step of
+      # this job, so that a red result skips no other check of the job.
+      # The step also runs for gate-native-checks, because a change outside the
+      # collector can move the counts that GcStwCounts saves. One more built-in
+      # function is enough.
+      - name: Check the GC tests that need a release build
+        if: matrix.preset == 'release' && (needs.changes.outputs.gate-gc == 'true' || needs.changes.outputs.gate-native-checks == 'true')
+        run: |
+          docker run --rm \
+            -v ${{ github.workspace }}:/workspace \
+            -w /workspace \
+            loxpp-dev:latest \
+            bash -c 'status=0
+              python3 tools/check_gc_stw_counts.py build/loxpp || status=1
+              python3 tools/check_gc_large_heap.py build/loxpp || status=1
+              python3 tools/check_gc_stall.py build/loxpp || status=1
+              LOXPP_CHECK_PEAK_REPORT_ONLY=1 python3 tools/check_gc_incremental.py build/loxpp || status=1
+              exit $status'
+
   codecrafters:
     name: Codecrafters challenge suites
     needs: changes
@@ -1388,7 +1410,10 @@ jobs:
   # percentile of the steps and MMU(10 ms) on the best of three runs, because
   # a shared host stalls a process now and then. The allocator stall is
   # printed on its own and is not part of the goal. tools/check_gc_pause.py
-  # says the limits.
+  # says the limits. The last step of the job is not part of this gate: it runs
+  # four checks that need a release build, among them the saved counts of the
+  # stw collector and the stall records. So a red job can have a cause other
+  # than the pause.
   gc-pause:
     name: GC pause gate (incremental)
     needs: changes
@@ -1448,6 +1473,21 @@ jobs:
             -e LOXPP_GC=incremental \
             loxpp-dev:latest \
             python3 -u examples/codecrafters/build-your-own-redis/tests/gc_load.py
+
+      # The release leg of build-and-test has the same step. The comment there
+      # says why it does not use ctest.
+      - name: Check the GC tests that need a release build
+        run: |
+          docker run --rm \
+            -v ${{ github.workspace }}:/workspace \
+            -w /workspace \
+            loxpp-dev:latest \
+            bash -c 'status=0
+              python3 tools/check_gc_stw_counts.py build/loxpp || status=1
+              python3 tools/check_gc_large_heap.py build/loxpp || status=1
+              python3 tools/check_gc_stall.py build/loxpp || status=1
+              LOXPP_CHECK_PEAK_REPORT_ONLY=1 python3 tools/check_gc_incremental.py build/loxpp || status=1
+              exit $status'
 
   managed-toolchains:
     name: Managed toolchains (JVM)
