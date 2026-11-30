@@ -1063,8 +1063,11 @@ jobs:
       # runs the scripts directly: their ctest entries skip on a tracing build,
       # and ctest exits with 0 on a skip. A script runs also after an earlier
       # one fails. The job gc-pause has the same step.
+      # The step also runs for gate-native-checks, because a change outside the
+      # collector can move the counts that GcStwCounts saves. One more built-in
+      # function is enough.
       - name: Check the GC tests that need a release build
-        if: matrix.preset == 'release' && needs.changes.outputs.gate-gc == 'true'
+        if: matrix.preset == 'release' && (needs.changes.outputs.gate-gc == 'true' || needs.changes.outputs.gate-native-checks == 'true')
         run: |
           docker run --rm \
             -v ${{ github.workspace }}:/workspace \
