@@ -42,10 +42,11 @@ A signal can also arrive before the run directory exists. A SIGTERM in that
 window leaves no directory at all (#1416): mutate.py holds the start open for
 MUTATE_START_PAUSE seconds, so this file can end the process inside it.
 
-The base directory of the run names the uid of its user (#1417). Two cases hold
-that: a file at the old fixed name does not stop a run, and a file at the name
-of this user ends the run with one message that names that path, and no
-traceback.
+The base directory of the run names the uid of its user (#1417). Three cases
+hold that: a file at the old fixed name does not stop a run, a file at the name
+of this user ends the run with one message that names that path, and a
+read-only base directory of this user ends it the same way. That last case runs
+only when this file is not root, because root ignores the mode.
 
 Usage:
     tests/check_mutate_interrupt.py
@@ -625,6 +626,39 @@ def base_unusable_case():
                 end_run(proc, [suite, d])
 
 
+def base_read_only_case():
+    """A base directory of this user that no one can write ends the run the same
+    way as a file does, and not with a traceback. The base directory exists
+    here, so this case fails at the open of the gate file and at no earlier
+    call."""
+    name = "a base directory that is read-only"
+    if os.getuid() == 0:
+        print("  skip %s: root ignores the mode" % name)
+        return
+    with tempfile.TemporaryDirectory(prefix="mutprobe-") as d:
+        suite = write_script(d, "suite.py", STUB_KILL)
+        base = os.path.join(d, "tmp", mutate.BASE_NAME)
+        os.makedirs(base)
+        os.chmod(base, 0o500)
+        out = os.path.join(d, "mutate.out")
+        try:
+            with open(out, "w") as log:
+                proc = start_mutate(d, suite, {"MUTATE_PROBE_MARKER": "unused"}, log)
+                try:
+                    status = wait_status(proc)
+                    text = open(out).read()
+                    check("%s: the run exits with 1" % name, status == 1,
+                          "status %r:\n%s" % (status, text[-2000:]))
+                    check("%s: the message names path %s" % (name, base), base in text,
+                          text[-2000:])
+                    check("%s: the run reports no traceback" % name, "Traceback" not in text,
+                          text[-2000:])
+                finally:
+                    end_run(proc, [suite, d])
+        finally:
+            os.chmod(base, 0o700)
+
+
 def normal_case():
     """A run that reaches its end removes the directory of its run, so it leaves
     no directory, as a run that a signal ended through the cleanup leaves none."""
@@ -775,6 +809,7 @@ def main():
     # The base directory names the uid of its user (#1417).
     base_name_case()
     base_unusable_case()
+    base_read_only_case()
     # A run that reaches its end leaves no directory either.
     normal_case()
     # A run removes the directory of a run that ended.
