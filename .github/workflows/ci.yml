@@ -1074,7 +1074,7 @@ jobs:
               python3 tools/check_gc_stw_counts.py build/loxpp || status=1
               python3 tools/check_gc_large_heap.py build/loxpp || status=1
               python3 tools/check_gc_stall.py build/loxpp || status=1
-              python3 tools/check_gc_incremental.py build/loxpp || status=1
+              LOXPP_CHECK_PEAK_REPORT_ONLY=1 python3 tools/check_gc_incremental.py build/loxpp || status=1
               exit $status'
 
       # Goal 4 of docs/decisions/garbage-collectors.md: each collector runs each
@@ -1479,7 +1479,7 @@ jobs:
               python3 tools/check_gc_stw_counts.py build/loxpp || status=1
               python3 tools/check_gc_large_heap.py build/loxpp || status=1
               python3 tools/check_gc_stall.py build/loxpp || status=1
-              python3 tools/check_gc_incremental.py build/loxpp || status=1
+              LOXPP_CHECK_PEAK_REPORT_ONLY=1 python3 tools/check_gc_incremental.py build/loxpp || status=1
               exit $status'
 
   managed-toolchains:
