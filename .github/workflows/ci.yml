@@ -1059,27 +1059,6 @@ jobs:
             loxpp-dev:latest \
             bash -c "ctest --test-dir build -R GcMinHeap --output-on-failure --no-tests=error"
 
-      # These four checks need a build that does not trace execution. The step
-      # runs the scripts directly: their ctest entries skip on a tracing build,
-      # and ctest exits with 0 on a skip. A script runs also after an earlier
-      # one fails. The job gc-pause has the same step.
-      # The step also runs for gate-native-checks, because a change outside the
-      # collector can move the counts that GcStwCounts saves. One more built-in
-      # function is enough.
-      - name: Check the GC tests that need a release build
-        if: matrix.preset == 'release' && (needs.changes.outputs.gate-gc == 'true' || needs.changes.outputs.gate-native-checks == 'true')
-        run: |
-          docker run --rm \
-            -v ${{ github.workspace }}:/workspace \
-            -w /workspace \
-            loxpp-dev:latest \
-            bash -c 'status=0
-              python3 tools/check_gc_stw_counts.py build/loxpp || status=1
-              python3 tools/check_gc_large_heap.py build/loxpp || status=1
-              python3 tools/check_gc_stall.py build/loxpp || status=1
-              LOXPP_CHECK_PEAK_REPORT_ONLY=1 python3 tools/check_gc_incremental.py build/loxpp || status=1
-              exit $status'
-
       # Goal 4 of docs/decisions/garbage-collectors.md: each collector runs each
       # suite. The binary is the same, and LOXPP_GC chooses the collector when a
       # heap starts. Each of the next steps first runs
@@ -1173,6 +1152,28 @@ jobs:
               sed -i 's|// expect: -0\$|// expect: 0|' test/number/literals.lox &&
               dart tool/bin/test.dart jlox --interpreter /workspace/bootstrap/lox_wrapper.sh
             "
+
+      # These four checks need a build that does not trace execution. The step
+      # runs the scripts directly: their ctest entries skip on a tracing build,
+      # and ctest exits with 0 on a skip. A script runs also after an earlier
+      # one fails. The job gc-pause has the same step. It is the last step of
+      # this job, so that a red result skips no other check of the job.
+      # The step also runs for gate-native-checks, because a change outside the
+      # collector can move the counts that GcStwCounts saves. One more built-in
+      # function is enough.
+      - name: Check the GC tests that need a release build
+        if: matrix.preset == 'release' && (needs.changes.outputs.gate-gc == 'true' || needs.changes.outputs.gate-native-checks == 'true')
+        run: |
+          docker run --rm \
+            -v ${{ github.workspace }}:/workspace \
+            -w /workspace \
+            loxpp-dev:latest \
+            bash -c 'status=0
+              python3 tools/check_gc_stw_counts.py build/loxpp || status=1
+              python3 tools/check_gc_large_heap.py build/loxpp || status=1
+              python3 tools/check_gc_stall.py build/loxpp || status=1
+              LOXPP_CHECK_PEAK_REPORT_ONLY=1 python3 tools/check_gc_incremental.py build/loxpp || status=1
+              exit $status'
 
   codecrafters:
     name: Codecrafters challenge suites
